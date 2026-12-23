@@ -12,10 +12,10 @@ struct Envelope<T> {
 
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Message<T> {
+pub struct Message<T, D = T> {
     pub version: T,
     pub oper_type: u8,
-    pub data: T,
+    pub data: D,
 }
 
 pub struct Dmsg<S> {
@@ -23,6 +23,7 @@ pub struct Dmsg<S> {
     buffer: Vec<u8>,
     last_rx: Option<u32>,
     tx: u32,
+    version: Option<String>,
 }
 
 impl<S: Read + Write> Dmsg<S> {
@@ -32,6 +33,7 @@ impl<S: Read + Write> Dmsg<S> {
             buffer: Vec::new(),
             last_rx: None,
             tx: 0,
+            version: None,
         }
     }
 
@@ -67,14 +69,50 @@ impl<S: Read + Write> Dmsg<S> {
                     "unexpected DMsg module",
                 ));
             }
-            return Ok(Some(serde_json::from_str(&envelope.data)?));
+            let message: Message<String, serde_json::Value> = serde_json::from_str(&envelope.data)?;
+            if let Some(version) = &self.version {
+                if version != &message.version {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "Cast+ message version changed during the session",
+                    ));
+                }
+            } else {
+                if message.version.is_empty()
+                    || message.version.len() > 64
+                    || !message.version.bytes().all(|b| b.is_ascii_graphic())
+                {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "invalid Cast+ message version",
+                    ));
+                }
+                self.version = Some(message.version.clone());
+            }
+            let data = match message.data {
+                serde_json::Value::String(text) => text,
+                object @ serde_json::Value::Object(_) if message.oper_type == 3 => {
+                    serde_json::to_string(&object)?
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidData,
+                        "unexpected Cast+ message data type",
+                    ));
+                }
+            };
+            return Ok(Some(Message {
+                version: message.version,
+                oper_type: message.oper_type,
+                data,
+            }));
         }
     }
 
     pub fn send(&mut self, oper_type: u8, data: &impl serde::Serialize) -> io::Result<()> {
         let data = serde_json::to_string(data)?;
         let message = serde_json::to_string(&Message {
-            version: "1.0",
+            version: self.version.as_deref().unwrap_or("1.0"),
             oper_type,
             data: &data,
         })?;

@@ -53,7 +53,7 @@ fn expect<T: DeserializeOwned>(wire: &mut Dmsg<TcpStream>, op: u8) -> io::Result
             "phone closed the Cast+ pairing session",
         )
     })?;
-    if incoming.version != "1.0" || incoming.oper_type != op {
+    if incoming.oper_type != op {
         return Err(invalid("unexpected HiSight pairing message"));
     }
     Ok(serde_json::from_str(&incoming.data)?)

@@ -2,7 +2,7 @@
 
 基于 [Uotan-Dev/CastPlus](https://github.com/Uotan-Dev/CastPlus) 的华为 Cast+ 无线投屏接收端。保留 Rust 接收库和命令行工具，新增适用于 Intel 和 Apple 芯片的 macOS 应用，支持局域网自动发现、VideoToolbox 硬解和低延迟播放。
 
-仅限 HarmonyOS 2-4, 暂不支持 HarmonyOS 5 以上的系统
+支持使用 Cast+ 的 HarmonyOS 2–4 设备。0.1.16 还兼容 Mate 60 Pro（HarmonyOS 7）发来的 `OH1.0` 连接请求和对象格式的投屏协商消息。已在 Intel iMac 上实测该手机，输入配对码后手机会自动收起输入框，Mac 可接收 1080p 视频。其他鸿蒙新版机型的兼容性尚未确认。
 
 ## 在 Mac 上接收手机或平板的 Cast+ 投屏
 
