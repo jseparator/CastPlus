@@ -5,7 +5,7 @@ use crate::session::{self, SessionCommand};
 use crate::sink::MediaSinkFactory;
 use crate::uibc::Key;
 use std::io::{self, ErrorKind};
-use std::net::TcpListener;
+use std::net::{IpAddr, TcpListener};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver as MpscReceiver, Sender};
@@ -55,6 +55,7 @@ pub fn control_channel() -> (Controller, ControlChannel) {
 
 pub struct CastPlusReceiver {
     config: ReceiverConfig,
+    device_id: Option<[u8; 32]>,
     sink_factory: Arc<dyn MediaSinkFactory>,
     observer: Arc<dyn Observer>,
 }
@@ -68,19 +69,29 @@ impl CastPlusReceiver {
         config.validate()?;
         Ok(Self {
             config,
+            device_id: None,
             sink_factory,
             observer,
         })
     }
 
+    pub fn with_device_id(mut self, id: [u8; 32]) -> Self {
+        self.device_id = Some(id);
+        self
+    }
+
     pub fn run(self, mut control: ControlChannel) -> io::Result<()> {
         let listener = TcpListener::bind((self.config.local_ip, session::PORT))?;
         listener.set_nonblocking(true)?;
-        let mut packets = discovery::build_packets(
+        let (local_id, profiles) = discovery::build_profile(
             self.config.local_ip,
-            self.config.phone_ip,
             &self.config.identity.display_name,
+            self.device_id,
         )?;
+        let peers = match self.config.discovery_prefix {
+            Some(prefix) => discovery::Peers::subnet(self.config.local_ip, prefix),
+            None => discovery::Peers::Fixed(self.config.phone_ip),
+        };
 
         self.observer.on_event(ReceiverEvent::Listening {
             local_ip: self.config.local_ip,
@@ -90,24 +101,30 @@ impl CastPlusReceiver {
             session_port: session::PORT,
         });
 
-        let session_config = self.config.clone();
+        let session_config = &self.config;
+        let session_peers = &peers;
         let session_observer = Arc::clone(&self.observer);
         let session_sink_factory = Arc::clone(&self.sink_factory);
         let session_shutdown = Arc::clone(&control.shutdown);
-        let local_id = packets.local_id;
 
         thread::scope(|scope| {
             scope.spawn(move || {
                 while !session_shutdown.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, peer)) => {
-                            if peer.ip() != session_config.phone_ip {
+                            let IpAddr::V4(phone) = peer.ip() else {
+                                continue;
+                            };
+                            if !session_peers.allows_session(phone) {
                                 continue;
                             }
+                            let mut connection = session_config.clone();
+                            connection.phone_ip = phone;
+                            connection.discovery_prefix = None;
                             if let Err(error) = stream.set_nonblocking(false).and_then(|()| {
                                 session::cast(
                                     stream,
-                                    &session_config,
+                                    &connection,
                                     local_id.as_bytes(),
                                     &mut control.commands,
                                     session_sink_factory.as_ref(),
@@ -117,6 +134,8 @@ impl CastPlusReceiver {
                                 session_observer.on_event(ReceiverEvent::SessionError {
                                     reason: error.to_string(),
                                 });
+                            } else {
+                                session_observer.on_event(ReceiverEvent::SessionEnded);
                             }
                         }
                         Err(error) if error.kind() == ErrorKind::WouldBlock => {
@@ -132,12 +151,12 @@ impl CastPlusReceiver {
                 }
             });
 
-            let result = discovery::run(
+            let result = discovery::listen(
                 self.config.local_ip,
-                self.config.phone_ip,
-                &mut packets.replies,
+                &peers,
                 &control.shutdown,
                 self.observer.as_ref(),
+                |phone, index| discovery::advertisement(phone, &profiles[index]),
             );
             control.shutdown.store(true, Ordering::Release);
             result

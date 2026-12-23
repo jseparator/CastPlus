@@ -390,7 +390,11 @@ impl Rtsp {
                 height,
                 bitrate,
             } = self.video;
-            let gop = (fps * 2).clamp(30, 600);
+            let gop = if std::env::var_os("CASTPLUS_MPV").is_some() {
+                fps.clamp(30, 600)
+            } else {
+                (fps * 2).clamp(30, 600)
+            };
             let vbr_min = (bitrate / 4).max(500_000);
             let vbr_max = (bitrate + bitrate / 2).min(20_000_000);
             let dpi = if height >= 1080 { 240 } else { 160 };

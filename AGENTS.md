@@ -16,7 +16,7 @@
   - `target/`: Generated Cargo build artifacts.
 - Language and version source: Rust edition 2024 declared in `Cargo.toml` (`castplus-discovery` v0.1.0, `publish = false`).
 - Dependencies and lockfile: Managed by Cargo in `Cargo.toml` and `Cargo.lock`; keep `Cargo.lock` intact unless dependency changes are required by the task.
-- Repository state: Git repository tracked on `main` (`origin`: `https://github.com/Uotan-Dev/CastPlus.git`); `.gitignore` excludes `target/` and `misc/`.
+- Repository state: SHA-256 Git repository on `main` with `origin` at `git@github.com:jseparator/CastPlus.git`, based on `Uotan-Dev/CastPlus`. The macOS app and Intel/ARM64 build script live in `macos/`. Local tools, build artifacts and application packages in `.local/`, `target/`, `misc/` and `outputs/` are ignored.
 
 ## Development Constraints
 

@@ -1,6 +1,11 @@
+mod app_player;
+mod live_feed;
+mod mpv_player;
+
+use app_player::AppPlayerFactory;
 use castplus_discovery::{
-    CastPlusReceiver, DeviceIdentity, FfplaySinkFactory, Key, Observer, ReceiverConfig,
-    ReceiverEvent, VideoConfig, control_channel,
+    CastPlusReceiver, DeviceIdentity, FfplaySinkFactory, Key, MediaSinkFactory, Observer,
+    ReceiverConfig, ReceiverEvent, VideoConfig, control_channel,
 };
 use clap::Parser;
 use std::ffi::OsString;
@@ -9,6 +14,23 @@ use std::net::Ipv4Addr;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::thread;
+
+#[derive(Debug, Clone)]
+enum Target {
+    Fixed(Ipv4Addr),
+    Subnet(u8),
+}
+
+fn parse_target(value: &str) -> Result<Target, String> {
+    if let Some(prefix) = value.strip_prefix("auto/") {
+        return prefix.parse::<u8>()
+            .ok()
+            .filter(|p| (1..=30).contains(p))
+            .map(Target::Subnet)
+            .ok_or_else(|| "expected auto/<prefix length 1–30>".to_owned());
+    }
+    value.parse().map(Target::Fixed).map_err(|_| "expected an IPv4 address or auto/<prefix>".to_owned())
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -20,8 +42,8 @@ struct Cli {
     #[arg(value_name = "PC IPv4")]
     local_ip: Ipv4Addr,
 
-    #[arg(value_name = "phone IPv4")]
-    phone_ip: Ipv4Addr,
+    #[arg(value_name = "phone IPv4 or auto/prefix", value_parser = parse_target)]
+    target: Target,
 
     #[arg(value_name = "display name")]
     display_name: Option<String>,
@@ -44,7 +66,14 @@ struct Cli {
 
 impl Cli {
     fn into_receiver_parts(self) -> (ReceiverConfig, FfplaySinkFactory) {
-        let mut config = ReceiverConfig::new(self.local_ip, self.phone_ip);
+        let mut config = match self.target {
+            Target::Fixed(ip) => ReceiverConfig::new(self.local_ip, ip),
+            Target::Subnet(prefix) => {
+                let mut config = ReceiverConfig::new(self.local_ip, Ipv4Addr::UNSPECIFIED);
+                config.discovery_prefix = Some(prefix);
+                config
+            }
+        };
         config.identity = match self.display_name {
             Some(name) => DeviceIdentity::platform_default(name),
             None => DeviceIdentity::default(),
@@ -74,6 +103,35 @@ impl Cli {
 }
 
 struct ConsoleObserver;
+
+struct AppObserver;
+
+impl Observer for AppObserver {
+    fn on_event(&self, event: ReceiverEvent) {
+        use serde_json::json;
+        let message = match event {
+            ReceiverEvent::Listening { .. } => json!({"event": "ready"}),
+            ReceiverEvent::DiscoveryAdvertisementSent { peer, .. } => json!({"event": "discovery", "ip": peer.ip()}),
+            ReceiverEvent::DiscoveryAck { peer, .. } => json!({"event": "ack", "ip": peer.ip()}),
+            ReceiverEvent::DiscoveryPortUnreachable { .. } => json!({"event": "unreachable"}),
+            ReceiverEvent::ServiceMessageUnsupported { .. } => json!({"event": "unsupported"}),
+            ReceiverEvent::PairingRequested { pin, phone_ip, .. } => json!({"event": "pin", "pin": pin, "ip": phone_ip}),
+            ReceiverEvent::PinVerified { .. } => json!({"event": "paired"}),
+            ReceiverEvent::TransportNegotiated { .. } => json!({"event": "transport"}),
+            ReceiverEvent::SessionStarted { .. } => json!({"event": "playing"}),
+            ReceiverEvent::SessionEnded => json!({"event": "ended"}),
+            ReceiverEvent::SessionError { reason } => json!({"event": "error", "reason": reason}),
+            ReceiverEvent::MediaStats(stats) => json!({
+                "event": "stats", "fps": stats.video_fps, "audio": stats.audio_fps,
+                "mbps": stats.video_mbps, "maxWrite": stats.max_sink_write.as_millis()
+            }),
+            _ => return,
+        };
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "{message}");
+        let _ = out.flush();
+    }
+}
 
 impl Observer for ConsoleObserver {
     fn on_event(&self, event: ReceiverEvent) {
@@ -134,6 +192,7 @@ impl Observer for ConsoleObserver {
                     println!("Phone controls: back, home.");
                 }
             }
+            ReceiverEvent::SessionEnded => println!("Cast+ session ended."),
             ReceiverEvent::ReverseControlUnavailable { reason } => {
                 eprintln!("Cast+ reverse control unavailable: {reason}");
             }
@@ -167,8 +226,24 @@ impl Observer for ConsoleObserver {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let (config, sink_factory) = cli.into_receiver_parts();
-    let receiver =
-        CastPlusReceiver::new(config, Arc::new(sink_factory), Arc::new(ConsoleObserver))?;
+    let app_mode = std::env::var_os("CASTPLUS_APP_EVENTS").is_some();
+    let observer: Arc<dyn Observer> = if app_mode {
+        Arc::new(AppObserver)
+    } else {
+        Arc::new(ConsoleObserver)
+    };
+    let player = AppPlayerFactory::new(sink_factory.clone(), config.video.fps);
+    let output: Arc<dyn MediaSinkFactory> = if app_mode {
+        Arc::new(player.clone())
+    } else {
+        Arc::new(sink_factory)
+    };
+    let mut receiver = CastPlusReceiver::new(config, output, observer)?;
+    if app_mode && let Some(value) = std::env::var_os("CASTPLUS_DEVICE_ID") {
+        let mut id = [0u8; 32];
+        hex::decode_to_slice(value.to_str().ok_or("invalid receiver device ID")?, &mut id)?;
+        receiver = receiver.with_device_id(id);
+    }
     let (controller, control_channel) = control_channel();
 
     thread::Builder::new()
@@ -179,11 +254,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "back" => controller.send_key(Key::Back),
                     "home" => controller.send_key(Key::Home),
                     "stop" => controller.stop_session(),
+                    "recover-audio" if app_mode => {
+                        player.recover_audio();
+                        true
+                    }
+                    "hide" | "resume" if app_mode => {
+                        player.set_hidden(line.trim() == "hide");
+                        true
+                    }
                     _ => true,
                 };
                 if !sent {
                     break;
                 }
+            }
+            if app_mode {
+                std::process::exit(0);
             }
         })?;
 
@@ -195,7 +281,11 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}");
+            if std::env::var_os("CASTPLUS_APP_EVENTS").is_some() {
+                println!("{}", serde_json::json!({"event": "fatal", "reason": e.to_string()}));
+            } else {
+                eprintln!("{e}");
+            }
             ExitCode::FAILURE
         }
     }

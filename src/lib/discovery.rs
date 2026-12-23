@@ -1,14 +1,75 @@
 use crate::coap;
 use crate::observer::{Observer, ReceiverEvent};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 5684;
 const DISCOVERY: &[u8] = b"device_discover";
 const CAST_BUSINESS_TYPE: u8 = 4;
+const MAX_SEARCHERS: usize = 64;
+const SEARCH_TTL: Duration = Duration::from_secs(120);
+
+pub(crate) enum Peers {
+    Fixed(Ipv4Addr),
+    Subnet {
+        local: Ipv4Addr,
+        mask: u32,
+        searches: Mutex<VecDeque<(Ipv4Addr, Instant)>>,
+    },
+}
+
+impl Peers {
+    pub(crate) fn subnet(local: Ipv4Addr, prefix: u8) -> Self {
+        Self::Subnet {
+            local,
+            mask: u32::MAX << (32 - prefix),
+            searches: Mutex::default(),
+        }
+    }
+
+    fn accepts_search(&self, ip: Ipv4Addr) -> bool {
+        match self {
+            Self::Fixed(phone) => *phone == ip,
+            Self::Subnet { local, mask, .. } => {
+                let host = u32::from(ip) & !*mask;
+                ip != *local
+                    && !ip.is_loopback()
+                    && !ip.is_multicast()
+                    && !ip.is_unspecified()
+                    && (u32::from(ip) & *mask) == (u32::from(*local) & *mask)
+                    && host != 0
+                    && host != !*mask
+            }
+        }
+    }
+
+    fn remember(&self, ip: Ipv4Addr) {
+        if let Self::Subnet { searches, .. } = self {
+            let mut entries = searches.lock().unwrap();
+            entries.retain(|(peer, time)| *peer != ip && time.elapsed() < SEARCH_TTL);
+            if entries.len() == MAX_SEARCHERS {
+                entries.pop_front();
+            }
+            entries.push_back((ip, Instant::now()));
+        }
+    }
+
+    pub(crate) fn allows_session(&self, ip: Ipv4Addr) -> bool {
+        match self {
+            Self::Fixed(phone) => ip == *phone,
+            Self::Subnet { searches, .. } => searches
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(peer, time)| *peer == ip && time.elapsed() < SEARCH_TTL),
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct Search<'a> {
@@ -63,12 +124,22 @@ pub fn reply_index(payload: &[u8], peer: Ipv4Addr) -> Option<usize> {
     }
 }
 
-pub fn build_packets(local: Ipv4Addr, phone: Ipv4Addr, name: &str) -> io::Result<DiscoveryPackets> {
-    let mut random = [0u8; 32];
-    getrandom::fill(&mut random).map_err(io::Error::other)?;
-    let local_id = hex::encode_upper(random);
+pub(crate) fn build_profile(
+    local: Ipv4Addr,
+    name: &str,
+    id: Option<[u8; 32]>,
+) -> io::Result<(String, [Vec<u8>; 2])> {
+    let id = match id {
+        Some(id) => id,
+        None => {
+            let mut random = [0u8; 32];
+            getrandom::fill(&mut random).map_err(io::Error::other)?;
+            random
+        }
+    };
+    let local_id = hex::encode_upper(id);
     let device_id = format!(r#"{{"UDID":"{local_id}"}}"#);
-    let device_hash = u64::from_be_bytes(random[..8].try_into().unwrap()).to_string();
+    let device_hash = u64::from_be_bytes(id[..8].try_into().unwrap()).to_string();
 
     // The Android demo registers TYPE_TV, HW_CAST_MIRROR, and the CastPlus discovery bit.
     let mut profile = Advertisement {
@@ -85,16 +156,24 @@ pub fn build_packets(local: Ipv4Addr, phone: Ipv4Addr, name: &str) -> io::Result
         b_type: 0,
         b_data: "",
     };
-    let host = phone.to_string();
-    let mut legacy = coap::post(&host, DISCOVERY);
-    serde_json::to_writer(&mut legacy, &profile)?;
+    let mut legacy = serde_json::to_vec(&profile)?;
     legacy.push(0);
     profile.b_type = CAST_BUSINESS_TYPE;
-    let mut cast = coap::post(&host, DISCOVERY);
-    serde_json::to_writer(&mut cast, &profile)?;
+    let mut cast = serde_json::to_vec(&profile)?;
     cast.push(0);
+    Ok((local_id, [legacy, cast]))
+}
+
+pub(crate) fn advertisement(phone: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
+    let mut reply = coap::post(&phone.to_string(), DISCOVERY);
+    reply.extend_from_slice(payload);
+    reply
+}
+
+pub fn build_packets(local: Ipv4Addr, phone: Ipv4Addr, name: &str) -> io::Result<DiscoveryPackets> {
+    let (local_id, profiles) = build_profile(local, name, None)?;
     Ok(DiscoveryPackets {
-        replies: [legacy, cast],
+        replies: profiles.map(|profile| advertisement(phone, &profile)),
         local_id,
     })
 }
@@ -106,9 +185,19 @@ pub fn run(
     shutdown: &AtomicBool,
     observer: &dyn Observer,
 ) -> io::Result<()> {
+    listen(local, &Peers::Fixed(phone), shutdown, observer, |_, index| {
+        replies[index].clone()
+    })
+}
+
+pub(crate) fn listen(
+    local: Ipv4Addr,
+    peers: &Peers,
+    shutdown: &AtomicBool,
+    observer: &dyn Observer,
+    reply_for: impl Fn(Ipv4Addr, usize) -> Vec<u8>,
+) -> io::Result<()> {
     let tx = UdpSocket::bind((local, 0))?;
-    let destination = SocketAddrV4::new(phone, PORT);
-    tx.connect(destination)?;
     tx.set_nonblocking(true)?;
     // A wildcard bind is needed to receive subnet broadcasts on Windows.
     let rx = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, PORT))?;
@@ -117,11 +206,14 @@ pub fn run(
     let mut mid = 0u16;
     let mut buf = [0; 2048];
     while !shutdown.load(Ordering::Acquire) {
-        match tx.recv(&mut buf) {
-            Ok(len) if len >= 4 && buf[0] == 0x60 => {
+        match tx.recv_from(&mut buf) {
+            Ok((len, SocketAddr::V4(sender)))
+                if len >= 4 && buf[0] == 0x60 && sender.port() == PORT
+                    && peers.allows_session(*sender.ip()) =>
+            {
                 let id = u16::from_be_bytes([buf[2], buf[3]]);
                 observer.on_event(ReceiverEvent::DiscoveryAck {
-                    peer: destination,
+                    peer: sender,
                     message_id: id,
                     code_class: buf[1] >> 5,
                     code_detail: buf[1] & 31,
@@ -129,8 +221,17 @@ pub fn run(
             }
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-            Err(e) if e.kind() == ErrorKind::ConnectionReset => {
-                observer.on_event(ReceiverEvent::DiscoveryPortUnreachable { peer: destination });
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused
+                ) =>
+            {
+                if let Peers::Fixed(ip) = peers {
+                    observer.on_event(ReceiverEvent::DiscoveryPortUnreachable {
+                        peer: SocketAddrV4::new(*ip, PORT),
+                    });
+                }
             }
             Err(e) => return Err(e),
         }
@@ -144,7 +245,8 @@ pub fn run(
         }) else {
             continue;
         };
-        if *source.ip() != phone || len == buf.len() {
+        let phone = *source.ip();
+        if !peers.accepts_search(phone) || len == buf.len() {
             continue;
         }
         let Some(request) = coap::parse_post(&buf[..len]) else {
@@ -154,16 +256,21 @@ pub fn run(
             let Some(index) = reply_index(request.payload, phone) else {
                 continue;
             };
-            let reply = &mut replies[index];
+            let mut reply = reply_for(phone, index);
             // nStackX answers a broadcast with a separate confirmable POST, not a CoAP response.
             mid = mid.wrapping_add(1);
             reply[2..4].copy_from_slice(&mid.to_be_bytes());
-            tx.send(reply)?;
+            let destination = SocketAddrV4::new(phone, PORT);
+            if tx.send_to(&reply, destination).is_err() {
+                observer.on_event(ReceiverEvent::DiscoveryPortUnreachable { peer: destination });
+                continue;
+            }
+            peers.remember(phone);
             observer.on_event(ReceiverEvent::DiscoveryAdvertisementSent {
                 peer: source,
                 message_id: mid,
             });
-        } else if request.path == b"service_msg" {
+        } else if request.path == b"service_msg" && peers.allows_session(phone) {
             observer.on_event(ReceiverEvent::ServiceMessageUnsupported { peer: source });
         }
     }

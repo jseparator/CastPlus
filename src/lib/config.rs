@@ -67,6 +67,7 @@ impl Default for DeviceIdentity {
 pub struct ReceiverConfig {
     pub local_ip: Ipv4Addr,
     pub phone_ip: Ipv4Addr,
+    pub discovery_prefix: Option<u8>,
     pub identity: DeviceIdentity,
     pub video: VideoConfig,
 }
@@ -76,17 +77,23 @@ impl ReceiverConfig {
         Self {
             local_ip,
             phone_ip,
+            discovery_prefix: None,
             identity: DeviceIdentity::default(),
             video: VideoConfig::default(),
         }
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        if [self.local_ip, self.phone_ip]
-            .iter()
-            .any(|ip| ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast())
-            || self.local_ip == self.phone_ip
-        {
+        let invalid = |ip: Ipv4Addr| ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast();
+        if let Some(prefix) = self.discovery_prefix {
+            if !(1..=30).contains(&prefix)
+                || invalid(self.local_ip)
+                || self.local_ip.is_loopback()
+                || !self.phone_ip.is_unspecified()
+            {
+                return Err("automatic discovery requires a LAN address and prefix length 1–30");
+            }
+        } else if invalid(self.local_ip) || invalid(self.phone_ip) || self.local_ip == self.phone_ip {
             return Err("PC and phone must have distinct unicast IPv4 addresses");
         }
         let name = &self.identity.display_name;

@@ -1,2 +1,5 @@
 target/
 misc/
+/.local/
+/outputs/
+.DS_Store

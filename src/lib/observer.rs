@@ -52,6 +52,7 @@ pub enum ReceiverEvent {
     SessionStarted {
         uibc_available: bool,
     },
+    SessionEnded,
     ReverseControlUnavailable {
         reason: String,
     },
