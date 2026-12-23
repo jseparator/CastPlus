@@ -9,11 +9,32 @@ local modes = {
 }
 local order = modes[view]
 local index = 1
+local applied_crop
+
+local function update_crop()
+    local width = mp.get_property_number("video-dec-params/w") or mp.get_property_number("width")
+    local height = mp.get_property_number("video-dec-params/h") or mp.get_property_number("height")
+    if not width or not height then return end
+    local crop = ""
+    if order[index] == "trim-sides" then
+        if width == 3840 and height == 2160 then
+            crop = "3480x2160+180+0"
+        elseif width == 2560 and height == 1440 then
+            crop = "2320x1440+120+0"
+        elseif width == 1920 and height == 1080 then
+            crop = "1740x1080+90+0"
+        end
+    end
+    if crop ~= applied_crop then
+        applied_crop = crop
+        mp.set_property("video-crop", crop)
+    end
+end
 
 local function set_view()
     if not order then return end
     local mode = order[index]
-    mp.set_property("video-crop", mode == "trim-sides" and "1740x1080+90+0" or "")
+    update_crop()
     mp.set_property("glsl-shaders", mode == "soft-sides" and shader or "")
 end
 
@@ -24,6 +45,7 @@ local function next_view()
 end
 
 if order then
+    mp.register_event("video-reconfig", update_crop)
     set_view()
     mp.add_forced_key_binding("w", "cast-view", next_view)
     mp.add_forced_key_binding("W", "cast-view-shift", next_view)
@@ -32,6 +54,13 @@ mp.add_forced_key_binding("F", "cast-fullscreen", function() mp.commandv("cycle"
 mp.add_forced_key_binding("M", "cast-mute", function() mp.commandv("cycle", "mute") end)
 
 local last_audio
+local last_position
+local last_update
+local drift_since
+local severe_since
+local drift_sign
+local next_reload = mp.get_time() + 4
+local reload_time
 local software_since
 local totals = {vo = 0, vd = 0}
 local previous = {vo = 0, vd = 0}
@@ -51,6 +80,47 @@ local function count_drops(key, name)
     return totals[key]
 end
 
+local function sync_audio(drift, audio, position, paused)
+    local now = mp.get_time()
+    local advancing = audio and last_audio and audio > last_audio
+        and position and last_position and position > last_position
+        and last_update and now - last_update < 0.75
+    last_update = now
+    last_position = position
+    if reload_time and now - reload_time >= 12 then
+        reload_time = nil
+    end
+    local settling = reload_time and now - reload_time < 2
+    local threshold = reload_time and 0.50 or 0.25
+    if paused or not advancing or not drift or math.abs(drift) < threshold
+        or settling or (not reload_time and now < next_reload)
+        or mp.get_property_bool("seeking", false)
+        or mp.get_property_bool("paused-for-cache", false) then
+        drift_since = nil
+        return
+    end
+    local sign = drift > 0
+    if not drift_since or drift_sign ~= sign then
+        drift_since = now
+        drift_sign = sign
+        severe_since = nil
+    end
+    severe_since = math.abs(drift) >= 0.65 and (severe_since or now) or nil
+    local duration = now - drift_since
+    if reload_time then
+        if duration < 5 then return end
+        reload_time = nil
+        drift_since = nil
+        return "persistent"
+    end
+    if duration < 3 and (not severe_since or now - severe_since < 1.5) then return end
+    drift_since = nil
+    next_reload = now + 20
+    reload_time = now
+    local ok, result = pcall(mp.commandv, "ao-reload")
+    return ok and result and "ao_reload" or "ao_reload_failed"
+end
+
 local function update()
     local decoder = mp.get_property("hwdec-current")
     local width = number("video-dec-params/w") or number("width")
@@ -66,7 +136,11 @@ local function update()
         software_since = nil
     end
     local audio = number("audio-pts")
+    local position = number("time-pos")
+    local drift = number("avsync")
+    local buffered = number("demuxer-cache-duration")
     local moving = audio ~= nil and audio ~= last_audio and not paused
+    local action = sync_audio(drift, audio, position, paused)
     last_audio = audio
     local meter = mp.get_property_native("af-metadata/meter")
     local peak = type(meter) == "table" and meter["lavfi.astats.Overall.Peak_level"] or nil
@@ -75,8 +149,11 @@ local function update()
         decoder = decoder,
         width = width,
         height = height,
-        time = number("time-pos"),
-        drift = number("avsync"),
+        time = position,
+        cacheMs = buffered and math.floor(buffered * 1000),
+        drift = drift,
+        clockDiff = audio and position and audio - position,
+        syncAction = action,
         drops = count_drops("vo", "frame-drop-count") + count_drops("vd", "decoder-frame-drop-count"),
         audioMoving = moving,
         peak = moving and peak or nil,

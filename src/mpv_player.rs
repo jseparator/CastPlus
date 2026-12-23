@@ -21,6 +21,10 @@ impl MpvPlayer {
         let executable = env::var_os("CASTPLUS_MPV")
             .ok_or_else(|| io::Error::other("missing mpv executable"))?;
         let script = env::var("CASTPLUS_MPV_SCRIPT").map_err(io::Error::other)?;
+        let scaler = match env::var("CASTPLUS_SCALER").as_deref() {
+            Ok("lanczos") => "lanczos",
+            _ => "bilinear",
+        };
         let mut command = Command::new(executable);
         command
             .args([
@@ -41,27 +45,30 @@ impl MpvPlayer {
                 "--hwdec=videotoolbox,videotoolbox-copy",
                 "--hwdec-codecs=h264",
                 "--vd-lavc-threads=1",
-                "--video-latency-hacks=yes",
-                "--scale=bilinear",
-                "--dscale=bilinear",
-                "--cscale=bilinear",
                 "--interpolation=no",
                 "--framedrop=vo",
                 "--demuxer=lavf",
                 "--demuxer-lavf-format=mpegts",
                 "--demuxer-lavf-probesize=2097152",
                 "--demuxer-lavf-analyzeduration=0.12",
-                "--cache=no",
+                "--cache=yes",
+                "--cache-secs=0.9",
                 "--cache-pause=no",
-                "--demuxer-readahead-secs=0.12",
-                "--demuxer-max-bytes=1MiB",
-                "--stream-buffer-size=8KiB",
+                "--demuxer-readahead-secs=0.9",
+                "--demuxer-max-bytes=4MiB",
+                "--demuxer-max-back-bytes=0",
+                "--stream-buffer-size=64KiB",
                 "--video-sync=audio",
+                "--autosync=12",
+                "--mc=0.008",
                 "--ao=coreaudio",
                 "--audio-channels=stereo",
-                "--audio-buffer=0.08",
+                "--audio-buffer=0.18",
                 "--af=@meter:lavfi=[astats=metadata=1:reset=6:measure_perchannel=none:measure_overall=Peak_level]",
             ])
+            .arg(format!("--scale={scaler}"))
+            .arg(format!("--dscale={scaler}"))
+            .arg(format!("--cscale={scaler}"))
             .arg(format!("--title={title}"))
             .arg(format!("--script={script}"));
         if env::var("CASTPLUS_VIDEO_VIEW").as_deref() == Ok("trim-sides") {

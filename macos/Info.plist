@@ -8,8 +8,8 @@
     <key>CFBundleExecutable</key><string>CastPlus</string>
     <key>CFBundleIdentifier</key><string>local.wuwei.MatePadCast</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.16</string>
-    <key>CFBundleVersion</key><string>17</string>
+    <key>CFBundleShortVersionString</key><string>0.1.20</string>
+    <key>CFBundleVersion</key><string>21</string>
     <key>CFBundleIconFile</key><string>CastPlusReceiver</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
     <key>NSHighResolutionCapable</key><true/>

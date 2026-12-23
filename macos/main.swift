@@ -141,6 +141,8 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
     private var monitor = AudioMonitor()
     private var recoveryPending = false
     private var nextAutomaticRecovery: TimeInterval = 0
+    private var nextSyncReopen: TimeInterval = 0
+    private var syncSettlingUntil: TimeInterval = 0
     private var hiddenPlayer = false
     private var waitingForVideo = false
     private let profile = NSPopUpButton()
@@ -154,7 +156,9 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         ("镜像 16:10", 1280, 800, 60, 5_500_000),
         ("流畅 16:9", 1280, 720, 60, 5_500_000),
         (ReceiverApp.trimTitle, 1920, 1080, 60, 7_500_000),
-        (ReceiverApp.softTitle, 1920, 1080, 60, 7_500_000)
+        (ReceiverApp.softTitle, 1920, 1080, 60, 7_500_000),
+        ("超清 16:9", 2560, 1440, 60, 16_000_000),
+        ("4K 16:9", 3840, 2160, 60, 20_000_000)
     ]
     private var receivedSize = ""
     private var decoder = ""
@@ -168,6 +172,11 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
     private var queueMs: Int?
     private var maxQueueMs = 0
     private var maxPipeMs = 0
+    private var maxVideoGapMs = 0
+    private var maxAudioGapMs = 0
+    private var minCacheMs: Int?
+    private var peakDrift: Double?
+    private var clockDifference: Double?
     private var skippedVideo = 0
     private var skippedAudio = 0
     private var resyncs = 0
@@ -217,7 +226,7 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         profile.addItems(withTitles: modes.map { "\($0.0) · \($0.3) fps" })
         let saved = UserDefaults.standard.integer(forKey: "profile")
         profile.selectItem(at: modes.indices.contains(saved) ? saved : 0)
-        profile.toolTip = "只去侧边会缩窄窗口，保留画面完整高度。柔化侧边用模糊背景填充两侧，适合 16:9 全屏。没有留白时选视频 16:9。"
+        profile.toolTip = "超清请求 2560 × 1440、60 fps、16 Mbps，4K 请求 3840 × 2160、60 fps、20 Mbps。实际画质取决于发送设备。只去侧边会保留画面完整高度，柔化侧边适合 16:9 全屏。"
         profile.target = self
         profile.action = #selector(changeMode)
         place(profile, 268, 276, 192, 31)
@@ -335,6 +344,16 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         visibility.isEnabled = true
     }
 
+    private func resetBufferStats() {
+        maxQueueMs = 0
+        maxPipeMs = 0
+        maxVideoGapMs = 0
+        maxAudioGapMs = 0
+        minCacheMs = nil
+        peakDrift = nil
+        clockDifference = nil
+    }
+
     private func resetPlaybackStats() {
         receivedSize = ""
         decoder = ""
@@ -342,11 +361,11 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         playerPaused = false
         drops = 0
         queueMs = nil
-        maxQueueMs = 0
-        maxPipeMs = 0
+        resetBufferStats()
         skippedVideo = 0
         skippedAudio = 0
         resyncs = 0
+        syncSettlingUntil = 0
         lastStats = .distantPast
         audioClock = false
         audioPeak = nil
@@ -412,8 +431,13 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         let token = generation
         lastFailure = ""
         let (title, width, height, fps, bitrate) = modes[profile.indexOfSelectedItem]
+        let highResolution = height >= 1440
+        let scaler = highResolution ? "lanczos" : "bilinear"
         let videoView: String?
-        if width == 1920 && height == 1080 {
+        if highResolution {
+            videoView = "original"
+            help.stringValue = "目标 \(bitrate / 1_000_000) Mbps，按 W 切换侧边显示。实际分辨率见投屏状态。"
+        } else if width == 1920 && height == 1080 {
             switch title {
             case Self.trimTitle:
                 videoView = "trim-sides"
@@ -442,13 +466,15 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         environment["CASTPLUS_APP_EVENTS"] = "1"
         environment["CASTPLUS_DEVICE_ID"] = receiverDeviceID()
         environment["CASTPLUS_VIDEO_VIEW"] = videoView
+        environment["CASTPLUS_SCALER"] = scaler
+        log("video_request \(width)x\(height) fps=\(fps) bitrate=\(bitrate)")
         let resources = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources")
         environment["CASTPLUS_MPV"] = nil
         if #available(macOS 15.0, *) {
             environment["CASTPLUS_MPV"] = helper.appendingPathComponent("mpv.app/Contents/MacOS/mpv").path
             environment["CASTPLUS_MPV_SCRIPT"] = resources.appendingPathComponent("castplus.lua").path
             environment["CASTPLUS_SIDES_SHADER"] = resources.appendingPathComponent("castplus-sides.glsl").path
-            log("player_preference mpv hwdec=videotoolbox")
+            log("player_preference mpv hwdec=videotoolbox scale=\(scaler)")
         }
         let sampleRate = outputSampleRate()
         environment["CASTPLUS_AUDIO_RATE"] = String(sampleRate)
@@ -600,11 +626,40 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         queueMs = data["queueMs"] as? Int
         maxQueueMs = max(maxQueueMs, data["maxQueueMs"] as? Int ?? 0)
         maxPipeMs = max(maxPipeMs, data["pipeMs"] as? Int ?? 0)
+        maxVideoGapMs = max(maxVideoGapMs, data["videoGapMs"] as? Int ?? 0)
+        maxAudioGapMs = max(maxAudioGapMs, data["audioGapMs"] as? Int ?? 0)
+        if let buffered = data["cacheMs"] as? Int, buffered >= 0 {
+            minCacheMs = min(minCacheMs ?? buffered, buffered)
+        }
         skippedVideo = data["skippedVideo"] as? Int ?? skippedVideo
         skippedAudio = data["skippedAudio"] as? Int ?? skippedAudio
         resyncs = data["resyncs"] as? Int ?? resyncs
         monitor.playbackTime = data["time"] as? Double
         monitor.drift = data["drift"] as? Double
+        if let drift = monitor.drift, abs(drift) > abs(peakDrift ?? 0) || peakDrift == nil {
+            peakDrift = drift
+        }
+        clockDifference = data["clockDiff"] as? Double
+        if let action = data["syncAction"] as? String, let drift = monitor.drift {
+            let now = ProcessInfo.processInfo.systemUptime
+            let offset = String(format: "%.0f", drift * 1000)
+            let clock = clockDifference.map { String(format: "%.0f", $0 * 1000) } ?? "unknown"
+            switch action {
+            case "ao_reload", "ao_reload_failed":
+                log("sync_\(action) av_ms=\(offset) clock_diff_ms=\(clock)")
+                syncSettlingUntil = now + 2
+            case "persistent":
+                log("sync_persistent av_ms=\(offset) clock_diff_ms=\(clock)")
+                if now >= nextAutomaticRecovery && now >= nextSyncReopen {
+                    requestRecovery(automaticReason: "persistent_av_drift")
+                    if recoveryPending {
+                        nextSyncReopen = now + 60
+                        return
+                    }
+                }
+            default: break
+            }
+        }
         if data["audioMoving"] as? Bool == true {
             audioMoving = true
             if !audioClock {
@@ -648,6 +703,7 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
             restoreAudio.isHidden = true
             hiddenPlayer = false
             nextAutomaticRecovery = 0
+            nextSyncReopen = 0
             resetPlaybackStats()
             show("投屏配对码", "请确认是你发起的投屏，再在手机或平板上输入下方六位数字。")
             let code = data["pin"] as? String ?? ""
@@ -703,7 +759,8 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
             let gap = monitor.gapSamples
             let drift = monitor.drift
             let wasArmed = monitor.armed
-            let reason = monitor.recoveryReason(audio: audio, video: playerPaused ? 0 : fps,
+            let settling = ProcessInfo.processInfo.systemUptime < syncSettlingUntil
+            let reason = monitor.recoveryReason(audio: audio, video: playerPaused || settling ? 0 : fps,
                                                 peak: peak, drops: drops, audioMoving: moving)
             if monitor.gapSamples == 2 {
                 log("audio_frames_stopped")
@@ -714,11 +771,16 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
             if monitor.afterGap >= 8 || reason != nil || Date().timeIntervalSince(lastStats) >= 5 {
                 lastStats = Date()
                 let av = drift.map { String(format: "%.0f", $0 * 1000) } ?? "unknown"
+                let avPeak = peakDrift.map { String(format: "%.0f", $0 * 1000) } ?? "unknown"
+                let clock = clockDifference.map { String(format: "%.0f", $0 * 1000) } ?? "unknown"
                 let write = queueMs == nil ? wait : maxPipeMs
-                let queue = queueMs.map { " queue_ms=\($0) queue_max_ms=\(maxQueueMs) skip_v=\(skippedVideo) skip_a=\(skippedAudio) resyncs=\(resyncs)" } ?? ""
+                let queue = queueMs.map {
+                    " queue_ms=\($0) queue_max_ms=\(maxQueueMs) skip_v=\(skippedVideo) skip_a=\(skippedAudio) resyncs=\(resyncs)"
+                        + " video_gap_ms=\(maxVideoGapMs) audio_gap_ms=\(maxAudioGapMs) cache_min_ms=\(minCacheMs.map(String.init) ?? "unknown")"
+                        + " av_peak_ms=\(avPeak) clock_diff_ms=\(clock)"
+                } ?? ""
                 log(String(format: "stats v=%.1f a=%.1f Mbps=%.2f drops=%d write_ms=%d", fps, audio, mbps, drops, write) + queue + " peak_db=\(level ?? "unknown") av_ms=\(av) armed=\(monitor.armed)")
-                maxQueueMs = 0
-                maxPipeMs = 0
+                resetBufferStats()
             }
             if let reason, ProcessInfo.processInfo.systemUptime >= nextAutomaticRecovery {
                 requestRecovery(automaticReason: reason)

@@ -1,10 +1,10 @@
 //!HOOK MAIN
 //!BIND HOOKED
-//!WHEN HOOKED.w 1920 = HOOKED.h 1080 = *
+//!WHEN HOOKED.w 1920 = HOOKED.h 1080 = * HOOKED.w 2560 = HOOKED.h 1440 = * + HOOKED.w 3840 = HOOKED.h 2160 = * +
 
 vec4 hook() {
     vec2 uv = HOOKED_pos;
-    float edge = 90.0 / 1920.0;
+    float edge = 3.0 / 64.0;
     float dist = min(uv.x, 1.0 - uv.x);
     if (dist >= edge) return HOOKED_tex(uv);
     float mirror = 2.0 * edge - dist;
