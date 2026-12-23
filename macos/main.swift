@@ -431,10 +431,14 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         let token = generation
         lastFailure = ""
         let (title, width, height, fps, bitrate) = modes[profile.indexOfSelectedItem]
-        let highResolution = height >= 1440
-        let scaler = highResolution ? "lanczos" : "bilinear"
+        let scaler: String
+        switch height {
+        case 1440: scaler = "lanczos2"
+        case 2160: scaler = "lanczos"
+        default: scaler = "bilinear"
+        }
         let videoView: String?
-        if highResolution {
+        if height >= 1440 {
             videoView = "original"
             help.stringValue = "目标 \(bitrate / 1_000_000) Mbps，按 W 切换侧边显示。实际分辨率见投屏状态。"
         } else if width == 1920 && height == 1080 {
@@ -474,7 +478,7 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
             environment["CASTPLUS_MPV"] = helper.appendingPathComponent("mpv.app/Contents/MacOS/mpv").path
             environment["CASTPLUS_MPV_SCRIPT"] = resources.appendingPathComponent("castplus.lua").path
             environment["CASTPLUS_SIDES_SHADER"] = resources.appendingPathComponent("castplus-sides.glsl").path
-            log("player_preference mpv hwdec=videotoolbox scale=\(scaler)")
+            log("player_preference mpv hwdec=videotoolbox scaler_preset=\(scaler)")
         }
         let sampleRate = outputSampleRate()
         environment["CASTPLUS_AUDIO_RATE"] = String(sampleRate)

@@ -21,9 +21,16 @@ impl MpvPlayer {
         let executable = env::var_os("CASTPLUS_MPV")
             .ok_or_else(|| io::Error::other("missing mpv executable"))?;
         let script = env::var("CASTPLUS_MPV_SCRIPT").map_err(io::Error::other)?;
-        let scaler = match env::var("CASTPLUS_SCALER").as_deref() {
-            Ok("lanczos") => "lanczos",
-            _ => "bilinear",
+        let scaling: &[&str] = match env::var("CASTPLUS_SCALER").as_deref() {
+            Ok("lanczos2") => &[
+                "--scale=lanczos",
+                "--scale-radius=2",
+                "--dscale=bilinear",
+                "--cscale=bilinear",
+                "--linear-downscaling=no",
+            ],
+            Ok("lanczos") => &["--scale=lanczos", "--dscale=lanczos", "--cscale=lanczos"],
+            _ => &["--scale=bilinear", "--dscale=bilinear", "--cscale=bilinear"],
         };
         let mut command = Command::new(executable);
         command
@@ -66,9 +73,7 @@ impl MpvPlayer {
                 "--audio-buffer=0.18",
                 "--af=@meter:lavfi=[astats=metadata=1:reset=6:measure_perchannel=none:measure_overall=Peak_level]",
             ])
-            .arg(format!("--scale={scaler}"))
-            .arg(format!("--dscale={scaler}"))
-            .arg(format!("--cscale={scaler}"))
+            .args(scaling)
             .arg(format!("--title={title}"))
             .arg(format!("--script={script}"));
         if env::var("CASTPLUS_VIDEO_VIEW").as_deref() == Ok("trim-sides") {
