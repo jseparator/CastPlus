@@ -1,9 +1,11 @@
 use crate::config::ReceiverConfig;
 use crate::discovery;
 use crate::observer::{Observer, ReceiverEvent};
+use crate::protocol::audio::AudioNegotiation;
 use crate::session::{self, SessionCommand};
 use crate::sink::MediaSinkFactory;
-use crate::uibc::Key;
+use crate::uibc::{Key, MirrorInput};
+use std::collections::HashSet;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, TcpListener};
 use std::sync::Arc;
@@ -19,6 +21,12 @@ pub struct Controller {
 }
 
 impl Controller {
+    pub fn send_mirror_input(&self, input: MirrorInput, permit: &Arc<()>) -> bool {
+        self.commands
+            .send(SessionCommand::Input(input, Arc::downgrade(permit)))
+            .is_ok()
+    }
+
     pub fn send_key(&self, key: Key) -> bool {
         self.commands.send(SessionCommand::Key(key)).is_ok()
     }
@@ -109,6 +117,8 @@ impl CastPlusReceiver {
 
         thread::scope(|scope| {
             scope.spawn(move || {
+                let prefer_320 = std::env::var("CASTPLUS_AAC_320").as_deref() == Ok("1");
+                let mut fallback_peers = HashSet::new();
                 while !session_shutdown.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, peer)) => {
@@ -121,14 +131,18 @@ impl CastPlusReceiver {
                             let mut connection = session_config.clone();
                             connection.phone_ip = phone;
                             connection.discovery_prefix = None;
+                            let mut audio = AudioNegotiation::new(
+                                prefer_320 && !fallback_peers.contains(&phone),
+                            );
                             if let Err(error) = stream.set_nonblocking(false).and_then(|()| {
-                                session::cast(
+                                session::cast_with_audio(
                                     stream,
                                     &connection,
                                     local_id.as_bytes(),
                                     &mut control.commands,
                                     session_sink_factory.as_ref(),
                                     &session_observer,
+                                    &mut audio,
                                 )
                             }) {
                                 session_observer.on_event(ReceiverEvent::SessionError {
@@ -136,6 +150,9 @@ impl CastPlusReceiver {
                                 });
                             } else {
                                 session_observer.on_event(ReceiverEvent::SessionEnded);
+                            }
+                            if audio.retrying_default() {
+                                fallback_peers.insert(phone);
                             }
                         }
                         Err(error) if error.kind() == ErrorKind::WouldBlock => {

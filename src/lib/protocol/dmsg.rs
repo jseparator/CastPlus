@@ -18,12 +18,32 @@ pub struct Message<T, D = T> {
     pub data: D,
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WireMessage<T> {
+    #[serde(flatten)]
+    message: T,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    sequence_number: serde_json::Value,
+}
+
+pub(crate) fn sequence_number(value: &serde_json::Value) -> Option<i32> {
+    i32::try_from(value.as_i64()?).ok()
+}
+
 pub struct Dmsg<S> {
     stream: S,
     buffer: Vec<u8>,
     last_rx: Option<u32>,
+    request_sequence: Option<(u8, i32)>,
     tx: u32,
     version: Option<String>,
+}
+
+impl Dmsg<std::net::TcpStream> {
+    pub(crate) fn set_read_timeout(&self, timeout: std::time::Duration) -> io::Result<()> {
+        self.stream.set_read_timeout(Some(timeout))
+    }
 }
 
 impl<S: Read + Write> Dmsg<S> {
@@ -32,13 +52,40 @@ impl<S: Read + Write> Dmsg<S> {
             stream,
             buffer: Vec::new(),
             last_rx: None,
+            request_sequence: None,
             tx: 0,
             version: None,
         }
     }
 
+    pub(crate) fn is_oh_v1(&self) -> bool {
+        self.version.as_deref() == Some("OH1.0")
+    }
+
+    pub(crate) fn reply_sequence(&self, op: u8) -> Option<i32> {
+        self.request_sequence
+            .filter(|(request_op, _)| *request_op == op)
+            .map(|(_, number)| number)
+    }
+
     pub fn recv(&mut self) -> io::Result<Option<Message<String>>> {
+        self.recv_inner(false, |_| {})
+    }
+
+    pub(crate) fn recv_consult(
+        &mut self,
+        report: impl FnMut(&'static str),
+    ) -> io::Result<Option<Message<String>>> {
+        self.recv_inner(self.is_oh_v1(), report)
+    }
+
+    fn recv_inner(
+        &mut self,
+        oh_consult: bool,
+        mut report: impl FnMut(&'static str),
+    ) -> io::Result<Option<Message<String>>> {
         let mut header = [0u8; 8];
+        let mut reported_repeat = false;
         loop {
             match self.stream.read(&mut header[..1]) {
                 Ok(0) => return Ok(None),
@@ -57,10 +104,10 @@ impl<S: Read + Write> Dmsg<S> {
             }
             self.buffer.resize(len, 0);
             self.stream.read_exact(&mut self.buffer)?;
-            if self.last_rx == Some(seq) {
+            let repeated = self.last_rx == Some(seq);
+            if repeated && !oh_consult {
                 continue;
             }
-            self.last_rx = Some(seq);
             let payload = self.buffer.strip_suffix(&[0]).unwrap_or(&self.buffer);
             let envelope: Envelope<String> = serde_json::from_slice(payload)?;
             if envelope.module_name != MODULE {
@@ -69,7 +116,9 @@ impl<S: Read + Write> Dmsg<S> {
                     "unexpected DMsg module",
                 ));
             }
-            let message: Message<String, serde_json::Value> = serde_json::from_str(&envelope.data)?;
+            let packet: WireMessage<Message<String, serde_json::Value>> =
+                serde_json::from_str(&envelope.data)?;
+            let message = packet.message;
             if let Some(version) = &self.version {
                 if version != &message.version {
                     return Err(io::Error::new(
@@ -89,6 +138,16 @@ impl<S: Read + Write> Dmsg<S> {
                 }
                 self.version = Some(message.version.clone());
             }
+            if repeated && message.oper_type != 3 {
+                if !reported_repeat {
+                    report("duplicate_ignored");
+                    reported_repeat = true;
+                }
+                continue;
+            }
+            if oh_consult {
+                report(if repeated { "reused_for_consult" } else { "new_frame" });
+            }
             let data = match message.data {
                 serde_json::Value::String(text) => text,
                 object @ serde_json::Value::Object(_) if message.oper_type == 3 => {
@@ -101,6 +160,9 @@ impl<S: Read + Write> Dmsg<S> {
                     ));
                 }
             };
+            self.last_rx = Some(seq);
+            self.request_sequence = sequence_number(&packet.sequence_number)
+                .map(|number| (message.oper_type, number));
             return Ok(Some(Message {
                 version: message.version,
                 oper_type: message.oper_type,
@@ -110,11 +172,23 @@ impl<S: Read + Write> Dmsg<S> {
     }
 
     pub fn send(&mut self, oper_type: u8, data: &impl serde::Serialize) -> io::Result<()> {
+        self.send_with_sequence(oper_type, data, None)
+    }
+
+    pub(crate) fn send_with_sequence(
+        &mut self,
+        oper_type: u8,
+        data: &impl serde::Serialize,
+        sequence_number: Option<i32>,
+    ) -> io::Result<()> {
         let data = serde_json::to_string(data)?;
-        let message = serde_json::to_string(&Message {
-            version: self.version.as_deref().unwrap_or("1.0"),
-            oper_type,
-            data: &data,
+        let message = serde_json::to_string(&WireMessage {
+            message: Message {
+                version: self.version.as_deref().unwrap_or("1.0"),
+                oper_type,
+                data: &data,
+            },
+            sequence_number: sequence_number.into(),
         })?;
         self.buffer.clear();
         self.buffer.extend_from_slice(&[0; 8]);

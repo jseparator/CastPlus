@@ -17,10 +17,12 @@
 
 use crate::config::VideoConfig;
 use crate::observer::{Observer, ReceiverEvent};
+use crate::protocol::audio::AudioNegotiation;
+use crate::uibc::InputPolicy;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes::cipher::{KeyIvInit, StreamCipher};
@@ -59,6 +61,7 @@ pub struct Rtsp {
     session: String,
     his_version: u32,
     video: VideoConfig,
+    pub(crate) input: Arc<Mutex<InputPolicy>>,
     observer: Arc<dyn Observer>,
 }
 
@@ -145,8 +148,18 @@ impl Rtsp {
         video: VideoConfig,
         observer: Arc<dyn Observer>,
     ) -> io::Result<Self> {
-        let stream =
-            TcpStream::connect_timeout(&SocketAddr::from((phone, port)), Duration::from_secs(60))?;
+        Self::connect_with_timeout(phone, port, key, video, observer, Duration::from_secs(60))
+    }
+
+    pub(crate) fn connect_with_timeout(
+        phone: Ipv4Addr,
+        port: u16,
+        key: &[u8; 16],
+        video: VideoConfig,
+        observer: Arc<dyn Observer>,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        let stream = TcpStream::connect_timeout(&SocketAddr::from((phone, port)), timeout)?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         Ok(Self {
@@ -158,6 +171,7 @@ impl Rtsp {
             session: String::new(),
             his_version: 1,
             video: video.clamped(),
+            input: Arc::new(Mutex::new(InputPolicy::new(video.clamped()))),
             observer,
         })
     }
@@ -175,6 +189,14 @@ impl Rtsp {
     /// both ways, GET_PARAMETER answers our capabilities, SET_PARAMETER (M4)
     /// is acknowledged and `SETUP` (M6) returns the source's ports.
     pub fn setup(&mut self, local_video_port: u16) -> io::Result<Ports> {
+        self.setup_with_audio(local_video_port, &mut AudioNegotiation::default())
+    }
+
+    pub(crate) fn setup_with_audio(
+        &mut self,
+        local_video_port: u16,
+        audio: &mut AudioNegotiation,
+    ) -> io::Result<Ports> {
         let body = "encrypt_description: encrypt_list=aes128ctr;version=1\r\n";
         let cseq = self.next_cseq();
         self.send(&format!(
@@ -241,7 +263,7 @@ impl Rtsp {
                     self.log("sent OPTIONS");
                 }
             } else if msg.method("GET_PARAMETER") {
-                let body = self.capabilities(&msg);
+                let body = self.capabilities(&msg, audio);
                 let caps = if body.is_empty() {
                     self.response(msg.cseq(), "")
                 } else {
@@ -253,6 +275,8 @@ impl Rtsp {
                 };
                 self.send(&caps)?;
             } else if msg.method("SET_PARAMETER") {
+                self.collect_input(&msg);
+                audio.collect(&msg.raw);
                 let trigger = msg
                     .raw
                     .lines()
@@ -262,7 +286,6 @@ impl Rtsp {
                 for line in msg.raw.lines() {
                     let lower = line.to_ascii_lowercase();
                     if lower.starts_with("his_video_formats:")
-                        || lower.starts_with("his_audio_codecs:")
                         || lower.starts_with("his_media_capability:")
                         || lower.starts_with("his_vtp:")
                     {
@@ -271,6 +294,7 @@ impl Rtsp {
                 }
                 self.send(&self.response(msg.cseq(), ""))?;
                 if trigger == Some("SETUP") {
+                    audio.report(self.observer.as_ref())?;
                     return self.setup_transport(local_video_port);
                 }
             } else {
@@ -345,6 +369,7 @@ impl Rtsp {
                     }
                     // M5 trigger, SEND_EVENT_CHANGE, OPTIONS or
                     // GET_PARAMETER keepalive probes from the source.
+                    self.collect_input(&msg);
                     self.send(&self.response(msg.cseq(), ""))?;
                 }
                 Err(error)
@@ -373,11 +398,16 @@ impl Rtsp {
         }
     }
 
+    fn collect_input(&self, msg: &Message) {
+        if msg.method("SET_PARAMETER") {
+            self.input.lock().unwrap().collect(&msg.raw, self.observer.as_ref());
+        }
+    }
+
     // ---- capability answer -------------------------------------------------
 
-    /// Echoes exactly the parameters the source asked about
-    /// (`encapGetParameterResponse` mirrors the requested keys).
-    fn capabilities(&self, request: &Message) -> String {
+    /// Answers the requested capabilities, optionally adding AAC format details.
+    fn capabilities(&self, request: &Message, audio: &mut AudioNegotiation) -> String {
         let asked = request.raw.to_ascii_lowercase();
         let mut body = String::new();
         if asked.contains("his_version") {
@@ -408,8 +438,14 @@ impl Rtsp {
             // 1 = AAC (sink default `h = 1` in `hisight.d.b.a`).
             body.push_str("his_audio_codecs: 1\r\n");
         }
+        audio.answer(
+            &request.raw,
+            request.cseq(),
+            &mut body,
+            self.observer.as_ref(),
+        );
         if asked.contains("his_uibc_capability") {
-            body.push_str("his_uibc_capability: input_category_list=GENERIC;generic_cap_list=none;hidc_cap_list=none;vendor_cap_list=virtualkey_back, virtualkey_home;\r\n");
+            self.input.lock().unwrap().offer(&mut body, self.observer.as_ref());
         }
         if asked.contains("his_feature") {
             body.push_str("his_feature: input_feature_set=101, 102, 103;\r\n");
@@ -535,6 +571,7 @@ impl Rtsp {
                 )));
             }
             if response.method("SET_PARAMETER") || response.method("GET_PARAMETER") {
+                self.collect_input(&response);
                 self.send(&self.response(response.cseq(), ""))?;
             } else if !response.is_response() {
                 return Err(invalid(&format!(

@@ -1,3 +1,4 @@
+mod binding_trace;
 pub mod config;
 pub mod discovery;
 pub mod observer;

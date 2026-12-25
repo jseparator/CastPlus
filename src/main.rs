@@ -1,5 +1,6 @@
 mod app_player;
 mod live_feed;
+mod mirror_click;
 mod mpv_player;
 
 use app_player::AppPlayerFactory;
@@ -117,12 +118,22 @@ impl Observer for AppObserver {
             ReceiverEvent::ServiceMessageUnsupported { .. } => json!({"event": "unsupported"}),
             ReceiverEvent::PairingRequested { pin, phone_ip, .. } => json!({"event": "pin", "pin": pin, "ip": phone_ip}),
             ReceiverEvent::PinVerified { .. } => json!({"event": "paired"}),
+            ReceiverEvent::BindingStatus(status) => json!({"event": "binding", "status": status}),
+            ReceiverEvent::BindingTrace { attempt, stage, result, elapsed, total } => json!({
+                "event": "binding_trace", "attempt": attempt, "stage": stage, "result": result,
+                "elapsedMs": elapsed.as_millis(), "totalMs": total.as_millis()
+            }),
             ReceiverEvent::TransportNegotiated { .. } => json!({"event": "transport"}),
             ReceiverEvent::SessionStarted { .. } => json!({"event": "playing"}),
             ReceiverEvent::SessionEnded => json!({"event": "ended"}),
             ReceiverEvent::SessionError { reason } => json!({"event": "error", "reason": reason}),
+            ReceiverEvent::AudioNegotiation { message } => json!({
+                "event": "audio_negotiation", "summary": message
+            }),
+            ReceiverEvent::InputTrace { message } => json!({"event": "uibc", "summary": message}),
             ReceiverEvent::MediaStats(stats) => json!({
                 "event": "stats", "fps": stats.video_fps, "audio": stats.audio_fps,
+                "audioBytes": stats.audio_bytes, "audioSeconds": stats.audio_seconds,
                 "mbps": stats.video_mbps, "maxWrite": stats.max_sink_write.as_millis()
             }),
             _ => return,
@@ -208,13 +219,25 @@ impl Observer for ConsoleObserver {
             ReceiverEvent::RtspTrace { message } => {
                 eprintln!("[rtsp] {message}");
             }
+            ReceiverEvent::AudioNegotiation { message } => eprintln!("[audio] {message}"),
+            ReceiverEvent::InputTrace { message } => eprintln!("[uibc] {message}"),
+            ReceiverEvent::BindingStatus(status) => eprintln!("[binding] {status}"),
+            ReceiverEvent::BindingTrace { attempt, stage, result, elapsed, total } => eprintln!(
+                "[binding] attempt={attempt} stage={stage} result={result} elapsed_ms={} total_ms={}",
+                elapsed.as_millis(), total.as_millis()
+            ),
             ReceiverEvent::MediaStats(stats) => {
                 eprintln!(
-                    "[stats] video={:.1}fps ({} idr, {:.2} Mbps) audio={:.1}fps pipe_write={:.1}ms (max {:.1}ms)",
+                    "[stats] video={:.1}fps ({} idr, {:.2} Mbps) audio={:.1}fps ({:.1} kbps) pipe_write={:.1}ms (max {:.1}ms)",
                     stats.video_fps,
                     stats.keyframes,
                     stats.video_mbps,
                     stats.audio_fps,
+                    if stats.audio_seconds > 0.0 {
+                        stats.audio_bytes as f64 * 0.008 / stats.audio_seconds
+                    } else {
+                        0.0
+                    },
                     stats.sink_write_time.as_secs_f64() * 1000.0,
                     stats.max_sink_write.as_secs_f64() * 1000.0,
                 );
@@ -232,7 +255,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Arc::new(ConsoleObserver)
     };
-    let player = AppPlayerFactory::new(sink_factory.clone(), config.video.fps);
+    let (controller, control_channel) = control_channel();
+    let player = AppPlayerFactory::new(sink_factory.clone(), config.video.fps, controller.clone());
     let output: Arc<dyn MediaSinkFactory> = if app_mode {
         Arc::new(player.clone())
     } else {
@@ -244,8 +268,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         hex::decode_to_slice(value.to_str().ok_or("invalid receiver device ID")?, &mut id)?;
         receiver = receiver.with_device_id(id);
     }
-    let (controller, control_channel) = control_channel();
-
     thread::Builder::new()
         .name("castplus-console".into())
         .spawn(move || {

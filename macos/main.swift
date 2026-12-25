@@ -15,19 +15,61 @@ private func receiverDeviceID() -> String {
     return bytes.map { String(format: "%02X", $0) }.joined()
 }
 
-private func outputSampleRate() -> Int {
+private func defaultOutputDevice() -> AudioDeviceID? {
     var property = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
                                               mScope: kAudioObjectPropertyScopeGlobal,
                                               mElement: kAudioObjectPropertyElementMain)
     var device = AudioDeviceID(kAudioObjectUnknown)
     var size = UInt32(MemoryLayout.size(ofValue: device))
     guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &property, 0, nil,
-                                    &size, &device) == noErr, device != kAudioObjectUnknown else { return 48000 }
-    property.mSelector = kAudioDevicePropertyNominalSampleRate
+                                    &size, &device) == noErr, device != kAudioObjectUnknown else { return nil }
+    return device
+}
+
+private func nominalRate(_ device: AudioDeviceID) -> Int? {
+    var property = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
     var rate = Float64(0)
-    size = UInt32(MemoryLayout.size(ofValue: rate))
-    guard AudioObjectGetPropertyData(device, &property, 0, nil, &size, &rate) == noErr else { return 48000 }
-    return rate.rounded() == 44100 ? 44100 : 48000
+    var size = UInt32(MemoryLayout.size(ofValue: rate))
+    guard AudioObjectGetPropertyData(device, &property, 0, nil, &size, &rate) == noErr,
+          rate.isFinite, rate > 0, rate < 1_000_000 else { return nil }
+    return Int(rate.rounded())
+}
+
+private func hasStereoOutput(_ device: AudioDeviceID) -> Bool {
+    var property = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration,
+                                              mScope: kAudioDevicePropertyScopeOutput,
+                                              mElement: kAudioObjectPropertyElementMain)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(device, &property, 0, nil, &size) == noErr,
+          size >= MemoryLayout<AudioBufferList>.size, size <= 65536 else { return false }
+    let storage = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+    defer { storage.deallocate() }
+    guard AudioObjectGetPropertyData(device, &property, 0, nil, &size, storage) == noErr,
+          size >= MemoryLayout<AudioBufferList>.size else { return false }
+    let list = storage.assumingMemoryBound(to: AudioBufferList.self)
+    let capacity = 1 + (Int(size) - MemoryLayout<AudioBufferList>.size) / MemoryLayout<AudioBuffer>.stride
+    guard Int(list.pointee.mNumberBuffers) <= capacity else { return false }
+    return UnsafeMutableAudioBufferListPointer(list).reduce(0) { $0 + Int($1.mNumberChannels) } >= 2
+}
+
+private func waitForStereoOutput() -> Bool {
+    var previous: (AudioDeviceID, Int)?
+    var stable = 0
+    for _ in 0..<60 {
+        if let device = defaultOutputDevice(), let rate = nominalRate(device),
+           rate >= 32000, hasStereoOutput(device) {
+            stable = previous?.0 == device && previous?.1 == rate ? stable + 1 : 1
+            if stable >= 3 { return true }
+            previous = (device, rate)
+        } else {
+            stable = 0
+            previous = nil
+        }
+        usleep(500_000)
+    }
+    return false
 }
 
 struct LocalNetwork: Equatable {
@@ -144,6 +186,9 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
     private var nextSyncReopen: TimeInterval = 0
     private var syncSettlingUntil: TimeInterval = 0
     private var hiddenPlayer = false
+    private var mirrorControlEnabled = true
+    private var bindingState = ""
+    private var inputHint: (text: String, until: TimeInterval)?
     private var waitingForVideo = false
     private let profile = NSPopUpButton()
     private let help = NSTextField(labelWithString: "")
@@ -163,6 +208,11 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
     private var receivedSize = ""
     private var decoder = ""
     private var audioMoving = false
+    private var decodedAudio = ""
+    private var selectedAudio: Bool?
+    private var lastView = ""
+    private var audioBytes = 0.0
+    private var audioSeconds = 0.0
     private var playerPaused = false
     private var audioState = "识别音轨中"
     private var audioPeak: Double?
@@ -170,6 +220,8 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
     private var lastStats = Date.distantPast
     private var drops = 0
     private var queueMs: Int?
+    private var interactive: Bool?
+    private var nextLatencySample = 0.0
     private var maxQueueMs = 0
     private var maxPipeMs = 0
     private var maxVideoGapMs = 0
@@ -180,6 +232,8 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
     private var skippedVideo = 0
     private var skippedAudio = 0
     private var resyncs = 0
+    private var idleRebases = 0
+    private var slowWrites = 0
     private var audioFailed = false
     private var busy = false
     private var lastFailure = ""
@@ -265,7 +319,7 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         wifi.contentTintColor = .controlAccentColor
         place(wifi, 27, 58, 20, 21)
         source.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
-        source.toolTip = "同一网段的设备可发现这台 Mac。请仅在自己的设备上输入配对码。"
+        source.toolTip = "首次配对的设备将记入本机钥匙串。请只在自己的设备上输入配对码。"
         place(source, 54, 58, 184, 21)
         UserDefaults.standard.removeObject(forKey: "tabletAddress")
         for b in [action, end] {
@@ -303,9 +357,9 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
     }
 
     private func log(_ event: String) {
-        guard lastEvent != event else { return }
+        guard lastEvent != event || event.hasPrefix("uibc_") else { return }
         lastEvent = event
-        var lines = (try? String(contentsOf: logFile, encoding: .utf8))?.split(separator: "\n").suffix(119).map(String.init) ?? []
+        var lines = (try? String(contentsOf: logFile, encoding: .utf8))?.split(separator: "\n").suffix(359).map(String.init) ?? []
         lines.append("\(ISO8601DateFormatter().string(from: Date())) \(event)")
         try? (lines.joined(separator: "\n") + "\n").write(to: logFile, atomically: true, encoding: .utf8)
     }
@@ -345,6 +399,8 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
     }
 
     private func resetBufferStats() {
+        audioBytes = 0
+        audioSeconds = 0
         maxQueueMs = 0
         maxPipeMs = 0
         maxVideoGapMs = 0
@@ -355,8 +411,14 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
     }
 
     private func resetPlaybackStats() {
+        inputHint = nil
+        interactive = nil
+        nextLatencySample = 0
         receivedSize = ""
         decoder = ""
+        decodedAudio = ""
+        selectedAudio = nil
+        lastView = ""
         audioMoving = false
         playerPaused = false
         drops = 0
@@ -365,6 +427,8 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         skippedVideo = 0
         skippedAudio = 0
         resyncs = 0
+        idleRebases = 0
+        slowWrites = 0
         syncSettlingUntil = 0
         lastStats = .distantPast
         audioClock = false
@@ -437,10 +501,10 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         case 2160: scaler = "lanczos"
         default: scaler = "bilinear"
         }
-        let videoView: String?
+        let videoView: String
         if height >= 1440 {
-            videoView = "original"
-            help.stringValue = "目标 \(bitrate / 1_000_000) Mbps，按 W 切换侧边显示。实际分辨率见投屏状态。"
+            videoView = "auto"
+            help.stringValue = "目标 \(bitrate / 1_000_000) Mbps，窗口自动跟随画面比例。按 W 显示完整原画。"
         } else if width == 1920 && height == 1080 {
             switch title {
             case Self.trimTitle:
@@ -450,12 +514,12 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
                 videoView = "soft-sides"
                 help.stringValue = "按 W 看原画，再按 W 只去侧边。按 F 切换全屏。"
             default:
-                videoView = "original"
-                help.stringValue = "在播放窗口按 W 只去侧边，再按 W 柔化两侧。按 F 切换全屏。"
+                videoView = "auto"
+                help.stringValue = "窗口自动跟随画面比例。按 W 显示完整原画，按 F 切换全屏。"
             }
         } else {
-            videoView = nil
-            help.stringValue = "最小化后仍可接收投屏。关闭此窗口会退出接收端。"
+            videoView = "compact"
+            help.stringValue = "按 W 切换自动比例和完整原画，按 F 切换全屏。"
         }
         UserDefaults.standard.set(profile.indexOfSelectedItem, forKey: "profile")
         address.stringValue = "\(host)  ·  \(width) × \(height)  ·  \(fps) fps"
@@ -468,19 +532,29 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
                            "--bitrate", "\(bitrate)"]
         var environment = ProcessInfo.processInfo.environment
         environment["CASTPLUS_APP_EVENTS"] = "1"
+        environment["CASTPLUS_TRUST"] = "1"
+        log("binding_policy storage=keychain reconnect=hichain fallback=pin diagnostics=stages oh_ack=peer_shape oh_trusted=single_confirmed")
         environment["CASTPLUS_DEVICE_ID"] = receiverDeviceID()
         environment["CASTPLUS_VIDEO_VIEW"] = videoView
         environment["CASTPLUS_SCALER"] = scaler
+        environment["CASTPLUS_AAC_320"] = "1"
+        log("audio_preference codec=aac target_bps=320000 sample_rate=48000 channels=2 proactive=true")
         log("video_request \(width)x\(height) fps=\(fps) bitrate=\(bitrate)")
         let resources = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources")
         environment["CASTPLUS_MPV"] = nil
         if #available(macOS 15.0, *) {
+            environment["CASTPLUS_MIRROR_TAP"] = "1"
+            log("uibc_policy scope=mirror input=left,drag,wheel_xy,right,esc default=on toggle=C transport=castplus unknown=block")
             environment["CASTPLUS_MPV"] = helper.appendingPathComponent("mpv.app/Contents/MacOS/mpv").path
             environment["CASTPLUS_MPV_SCRIPT"] = resources.appendingPathComponent("castplus.lua").path
+            environment["CASTPLUS_AUDIO_PROBE"] = Bundle.main.executableURL?.path
             environment["CASTPLUS_SIDES_SHADER"] = resources.appendingPathComponent("castplus-sides.glsl").path
             log("player_preference mpv hwdec=videotoolbox scaler_preset=\(scaler)")
+            log("playback_policy view=\(videoView) audio=follow_source")
+            log("latency_auto idle_ms=5000 interactive_ms=100 viewing_ms=900 catch_up=adaptive cache=gradual crop=absolute idle_gap_ms=500")
+            log("stereo_recovery enabled=\(environment["CASTPLUS_AUDIO_PROBE"] != nil) mode=ao_reload")
         }
-        let sampleRate = outputSampleRate()
+        let sampleRate = defaultOutputDevice().flatMap(nominalRate) == 44100 ? 44100 : 48000
         environment["CASTPLUS_AUDIO_RATE"] = String(sampleRate)
         log("output_rate \(sampleRate)")
         child.environment = environment
@@ -604,8 +678,64 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func recordLatency(_ data: [String: Any]) {
+        guard let active = data["interactive"] as? Bool else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if data["latencySettling"] as? Bool == true {
+            syncSettlingUntil = max(syncSettlingUntil, now + 0.5)
+        }
+        let changed = interactive != active
+        guard changed || (active && now >= nextLatencySample) else { return }
+        interactive = active
+        nextLatencySample = now + 1
+        let mode = active ? "interactive" : "viewing"
+        let target = (data["cacheTarget"] as? Double).map { Int(($0 * 1000).rounded()) } ?? -1
+        let read = (data["readTarget"] as? Double).map { Int(($0 * 1000).rounded()) } ?? -1
+        let speed = String(format: "%.2f", data["playbackSpeed"] as? Double ?? 1)
+        let cache = data["cacheMs"] as? Int ?? -1
+        let queue = data["queueMs"] as? Int ?? -1
+        let videoQueue = data["videoQueueMs"] as? Int ?? -1
+        let videoCache = data["videoCacheMs"] as? Int ?? -1
+        let videoLag = data["videoLagMs"] as? Int ?? -1
+        let reason = data["catchReason"] as? String ?? "unknown"
+        let drift = (data["drift"] as? Double).map { String(format: "%.0f", $0 * 1000) } ?? "unknown"
+        log("latency mode=\(mode) target_ms=\(target) read_ms=\(read) cache_ms=\(cache) queue_ms=\(queue)"
+            + " video_queue_ms=\(videoQueue) video_cache_ms=\(videoCache) video_lag_ms=\(videoLag)"
+            + " speed=\(speed) reason=\(reason) av_ms=\(drift)")
+    }
+
     private func mpvStatus(_ data: [String: Any]) {
         guard busy, !hiddenPlayer, !waitingForVideo, !recoveryPending else { return }
+        recordLatency(data)
+        if let mode = data["viewMode"] as? String, let crop = data["crop"] as? String {
+            let view = "display mode=\(mode) crop=\(crop.isEmpty ? "full" : crop)"
+            if view != lastView {
+                lastView = view
+                log(view)
+            }
+        }
+        if let action = data["audioSwitch"] as? String {
+            log("audio_track request=\(action)")
+        }
+        if data["audioTrack"] != nil, let selected = data["audioSelected"] as? Bool,
+           selected != selectedAudio {
+            let present = data["sourceAudio"] as? Bool == true
+            log("audio_track selected=\(selected) source_active=\(present)")
+            if selectedAudio != nil {
+                syncSettlingUntil = max(syncSettlingUntil, ProcessInfo.processInfo.systemUptime + 3)
+                decodedAudio = ""
+            }
+            selectedAudio = selected
+        }
+        if let rate = data["audioRate"] as? Int, let channels = data["audioChannels"] as? Int {
+            let outRate = (data["outputRate"] as? Int).map(String.init) ?? "unknown"
+            let outChannels = (data["outputChannels"] as? Int).map(String.init) ?? "unknown"
+            let format = "audio_decoded rate=\(rate) channels=\(channels) output_rate=\(outRate) output_channels=\(outChannels)"
+            if decodedAudio != format {
+                decodedAudio = format
+                log(format)
+            }
+        }
         let active = data["decoder"] as? String ?? ""
         let label: String
         switch active {
@@ -638,12 +768,24 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         skippedVideo = data["skippedVideo"] as? Int ?? skippedVideo
         skippedAudio = data["skippedAudio"] as? Int ?? skippedAudio
         resyncs = data["resyncs"] as? Int ?? resyncs
+        idleRebases = data["idleRebases"] as? Int ?? idleRebases
+        slowWrites = data["slowWrites"] as? Int ?? slowWrites
         monitor.playbackTime = data["time"] as? Double
         monitor.drift = data["drift"] as? Double
         if let drift = monitor.drift, abs(drift) > abs(peakDrift ?? 0) || peakDrift == nil {
             peakDrift = drift
         }
         clockDifference = data["clockDiff"] as? Double
+        if let action = data["stereoAction"] as? String {
+            switch action {
+            case "ao_reload", "ao_reload_failed":
+                syncSettlingUntil = ProcessInfo.processInfo.systemUptime + 3
+                log("stereo_\(action)")
+            case "waiting", "restored", "unresolved", "probe_failed":
+                log("stereo_\(action)")
+            default: break
+            }
+        }
         if let action = data["syncAction"] as? String, let drift = monitor.drift {
             let now = ProcessInfo.processInfo.systemUptime
             let offset = String(format: "%.0f", drift * 1000)
@@ -680,6 +822,78 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
     private func consume(_ line: Data) {
         guard let data = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
               let event = data["event"] as? String else { return }
+        if event == "binding_trace" {
+            if let attempt = data["attempt"] as? Int, let stage = data["stage"] as? String,
+               let result = data["result"] as? String, let elapsed = data["elapsedMs"] as? Int,
+               let total = data["totalMs"] as? Int {
+                log("binding_trace attempt=\(attempt) stage=\(stage) result=\(result) elapsed_ms=\(elapsed) total_ms=\(total)")
+            }
+            return
+        }
+        if event == "binding", let state = data["status"] as? String {
+            bindingState = state
+            log("binding state=\(state)")
+            switch state {
+            case "checking":
+                busy = true
+                mirrorControlEnabled = true
+                nextAutomaticRecovery = 0
+                nextSyncReopen = 0
+                resetPlaybackStats()
+                show("正在验证已绑定设备", "认证成功后将直接投屏。", .controlAccentColor)
+            case "verified":
+                show("设备验证成功", "正在连接视频和音频…", .systemGreen)
+            case "fallback_pin", "retry_pin":
+                show("切换到验证码配对", "若手机或平板已经断开，请重新选择 CastPlus。", .systemOrange)
+            default: break
+            }
+            return
+        }
+        if event == "uibc", let summary = data["summary"] as? String {
+            log(summary)
+            if summary.hasPrefix("uibc_control ") {
+                mirrorControlEnabled = summary.contains("enabled=true")
+                inputHint = nil
+            } else if summary.hasPrefix("uibc_result ") {
+                guard mirrorControlEnabled, !summary.contains("result=cancelled") else { return }
+                let hint: String
+                if summary.contains("result=pair_written") {
+                    hint = "已发送无线点击。"
+                } else if summary.contains("result=swipe_written") {
+                    hint = "已发送无线滑动。"
+                } else if summary.contains("result=back_written") {
+                    hint = "已发送返回键。"
+                } else if summary.contains("result=back_declined") {
+                    hint = "设备未接受返回键，本次未发送。"
+                } else if summary.contains("result=move_declined") {
+                    hint = "设备未接受触点移动，本次未发送。"
+                } else if summary.contains("result=non_mirror") {
+                    hint = "检测到非镜像投屏，已拦截操作。"
+                } else if summary.contains("result=mode_unknown") {
+                    hint = "尚未确认镜像模式，已拦截操作。"
+                } else if summary.contains("result=geometry") || summary.contains("result=stale") {
+                    hint = "画面比例已变化或操作已过期，未发送。"
+                } else {
+                    hint = "本次无线操作未完成，投屏可继续。"
+                }
+                inputHint = (hint, ProcessInfo.processInfo.systemUptime + 5)
+            } else if summary.hasPrefix("uibc_block ") {
+                let hint: String
+                if summary.contains("reason=outside_video") || summary.contains("reason=side_margin") {
+                    hint = "指针位于画面边缘或黑边，未发送。"
+                } else if summary.contains("reason=long_press") || summary.contains("reason=gesture_timeout") {
+                    hint = "按住时间过长，未发送。请在 4 秒内完成拖动。"
+                } else {
+                    hint = "未发送操作，请等画面稳定后再试。"
+                }
+                inputHint = (hint, ProcessInfo.processInfo.systemUptime + 4)
+            }
+            return
+        }
+        if event == "audio_negotiation" {
+            if let summary = data["summary"] as? String { log(summary) }
+            return
+        }
         if event == "mpv_status" {
             mpvStatus(data)
             return
@@ -688,12 +902,13 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         if event != "stats" && !(event == "ack" && lastEvent == "discovery") { log(event) }
         switch event {
         case "ready", "ended":
+            bindingState = ""
             busy = false
             source.stringValue = "同网段自动发现"
             visibility.isHidden = true
             restoreAudio.isHidden = true
             hiddenPlayer = false
-            show("等待无线投屏", "在手机或平板上打开「无线投屏」，选择「\(name)」。\n配对码会显示在这里。", .systemGreen)
+            show("等待无线投屏", "在手机或平板上选择「\(name)」。\n首次输入配对码后，重连时将尝试自动认证。", .systemGreen)
         case "discovery", "ack":
             show("已响应局域网搜索", "在「无线投屏」列表中选择「\(name)」。", .controlAccentColor)
         case "unreachable":
@@ -702,6 +917,7 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
             show("等待兼容的连接请求", "收到暂未支持的 service_msg 请求。请从手机或平板的控制中心使用无线镜像投屏。", .systemOrange)
         case "pin":
             busy = true
+            mirrorControlEnabled = true
             if let ip = data["ip"] as? String { source.stringValue = "来自 \(ip)" }
             visibility.isHidden = true
             restoreAudio.isHidden = true
@@ -709,7 +925,12 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
             nextAutomaticRecovery = 0
             nextSyncReopen = 0
             resetPlaybackStats()
-            show("投屏配对码", "请确认是你发起的投屏，再在手机或平板上输入下方六位数字。")
+            let retry = ["retry_pin", "fallback_pin"].contains(bindingState)
+            let instructions = bindingState == "read_unavailable"
+                ? "本次无法读取钥匙串。可使用下方六位数字进行临时配对。"
+                : "投屏成功后会记住此设备。请只在自己的手机或平板上输入下方六位数字。"
+            show(retry ? "请重新配对" : "投屏配对码",
+                 instructions)
             let code = data["pin"] as? String ?? ""
             pin.stringValue = code.count == 6 ? "\(code.prefix(3))  \(code.suffix(3))" : code
             window.deminiaturize(nil)
@@ -720,6 +941,13 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
             show("配对成功", "正在连接视频和音频…", .systemGreen)
         case "playing":
             setPlayerHidden(false)
+            if bindingState == "saved" {
+                inputHint = ("已保存设备绑定，下次连接时将尝试自动认证。", ProcessInfo.processInfo.systemUptime + 6)
+            } else if bindingState == "verified" {
+                inputHint = ("已通过设备自动认证。", ProcessInfo.processInfo.systemUptime + 6)
+            } else if ["read_unavailable", "write_unavailable"].contains(bindingState) {
+                inputHint = ("钥匙串不可用，本次未保存设备绑定。", ProcessInfo.processInfo.systemUptime + 8)
+            }
             show("正在投屏", "按播放器中的 F 键切换全屏，在投屏设备上停止投屏即可断开。", .systemGreen)
         case "mpv_failed", "mpv_timeout":
             resetPlaybackStats()
@@ -755,6 +983,9 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
             let fps = data["fps"] as? Double ?? 0
             let mbps = data["mbps"] as? Double ?? 0
             let audio = data["audio"] as? Double ?? 0
+            audioBytes += data["audioBytes"] as? Double ?? 0
+            audioSeconds += data["audioSeconds"] as? Double ?? 0
+            let audioKbps = audioSeconds > 0 ? audioBytes * 0.008 / audioSeconds : 0
             let wait = data["maxWrite"] as? Int ?? 0
             let peak = audioPeak
             audioPeak = nil
@@ -780,10 +1011,12 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
                 let write = queueMs == nil ? wait : maxPipeMs
                 let queue = queueMs.map {
                     " queue_ms=\($0) queue_max_ms=\(maxQueueMs) skip_v=\(skippedVideo) skip_a=\(skippedAudio) resyncs=\(resyncs)"
+                        + " idle_rebases=\(idleRebases) slow_writes=\(slowWrites)"
                         + " video_gap_ms=\(maxVideoGapMs) audio_gap_ms=\(maxAudioGapMs) cache_min_ms=\(minCacheMs.map(String.init) ?? "unknown")"
                         + " av_peak_ms=\(avPeak) clock_diff_ms=\(clock)"
                 } ?? ""
-                log(String(format: "stats v=%.1f a=%.1f Mbps=%.2f drops=%d write_ms=%d", fps, audio, mbps, drops, write) + queue + " peak_db=\(level ?? "unknown") av_ms=\(av) armed=\(monitor.armed)")
+                let payload = String(format: " audio_kbps=%.1f audio_bytes=%.0f audio_seconds=%.3f", audioKbps, audioBytes, audioSeconds)
+                log(String(format: "stats v=%.1f a=%.1f Mbps=%.2f drops=%d write_ms=%d", fps, audio, mbps, drops, write) + payload + queue + " peak_db=\(level ?? "unknown") av_ms=\(av) armed=\(monitor.armed)")
                 resetBufferStats()
             }
             if let reason, ProcessInfo.processInfo.systemUptime >= nextAutomaticRecovery {
@@ -809,10 +1042,18 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
                 quality += "  ·  排队 \(queueMs) ms"
                 if skippedVideo > 0 { quality += "  ·  跳过 \(skippedVideo) 帧" }
             }
-            let playing = ["正在投屏", receivedSize, decoder].filter { !$0.isEmpty }.joined(separator: "  ·  ")
-            var info = "\(quality)\n\(sound)   ·   音频 \(Int(audio.rounded())) 帧/秒"
-            if !audioFailed && (monitor.silentSamples >= 4 || monitor.gapSamples >= 4) {
+            let playing = [interactive == true ? "低延迟" : "正在投屏", receivedSize, decoder]
+                .filter { !$0.isEmpty }.joined(separator: "  ·  ")
+            let rate = audio > 0 && audioKbps > 0 ? "AAC \(Int(audioKbps.rounded())) kbps" : "音频"
+            var info = "\(quality)\n\(sound)  ·  \(rate)  ·  \(Int(audio.rounded())) 帧/秒"
+            if let inputHint, inputHint.until > ProcessInfo.processInfo.systemUptime {
+                info += "\n\(inputHint.text)"
+            } else if !audioFailed && (monitor.silentSamples >= 4 || monitor.gapSamples >= 4) {
                 info += "\n若平板在出声，点投屏胶囊，再点卡片空白处切换声音。"
+            } else if !decoder.isEmpty && process?.environment?["CASTPLUS_MIRROR_TAP"] == "1" {
+                info += mirrorControlEnabled
+                    ? "\n反控已开启。切到单应用投屏前，请在播放器中按 C 关闭。"
+                    : "\n反控已关闭。镜像主屏时，在播放器中按 C 开启。"
             }
             show(playing, info, audioFailed ? .systemOrange : .systemGreen)
         case "error", "fatal":
@@ -828,6 +1069,10 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationWillTerminate(_ notification: Notification) { stop() }
+}
+
+if CommandLine.arguments.dropFirst().elementsEqual(["--wait-for-stereo"]) {
+    exit(waitForStereoOutput() ? 0 : 1)
 }
 
 let app = NSApplication.shared

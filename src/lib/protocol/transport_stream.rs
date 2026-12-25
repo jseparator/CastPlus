@@ -153,7 +153,7 @@ fn crc32(table: &[u8]) -> u32 {
     })
 }
 
-fn is_adts(data: &[u8]) -> bool {
+pub(crate) fn is_adts(data: &[u8]) -> bool {
     let Some((header, _)) = data.split_first_chunk::<7>() else {
         return false;
     };

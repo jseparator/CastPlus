@@ -3,3 +3,4 @@ misc/
 /.local/
 /outputs/
 .DS_Store
+/.idea/

@@ -1,11 +1,14 @@
 use crate::mpv_player::MpvPlayer;
-use castplus_discovery::{AccessUnit, FfplaySinkFactory, MediaSink, MediaSinkFactory, MediaTrack};
+use castplus_discovery::{
+    AccessUnit, Controller, FfplaySinkFactory, MediaSink, MediaSinkFactory, MediaTrack,
+};
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
 pub struct AppPlayerFactory {
+    controller: Controller,
     factory: FfplaySinkFactory,
     fps: u32,
     hidden: Arc<AtomicBool>,
@@ -13,8 +16,9 @@ pub struct AppPlayerFactory {
 }
 
 impl AppPlayerFactory {
-    pub fn new(factory: FfplaySinkFactory, fps: u32) -> Self {
+    pub fn new(factory: FfplaySinkFactory, fps: u32, controller: Controller) -> Self {
         Self {
+            controller,
             factory,
             fps,
             hidden: Arc::new(AtomicBool::new(false)),
@@ -41,6 +45,7 @@ impl MediaSinkFactory for AppPlayerFactory {
             control: self.clone(),
             title: title.to_owned(),
             player: None,
+            mirror_enabled: Arc::new(AtomicBool::new(true)),
             use_mpv: std::env::var_os("CASTPLUS_MPV").is_some(),
             hidden: false,
             headers: Default::default(),
@@ -54,6 +59,7 @@ struct AppPlayer {
     control: AppPlayerFactory,
     title: String,
     player: Option<Box<dyn MediaSink>>,
+    mirror_enabled: Arc<AtomicBool>,
     use_mpv: bool,
     hidden: bool,
     headers: [Vec<u8>; 2],
@@ -68,7 +74,12 @@ fn notify(event: &str) {
 impl AppPlayer {
     fn open_player(&mut self) -> io::Result<Box<dyn MediaSink>> {
         if self.use_mpv {
-            match MpvPlayer::open(&self.title, self.control.fps) {
+            match MpvPlayer::open(
+                &self.title,
+                self.control.fps,
+                self.control.controller.clone(),
+                Arc::clone(&self.mirror_enabled),
+            ) {
                 Ok(player) => return Ok(Box::new(player)),
                 Err(_) => {
                     self.use_mpv = false;

@@ -6,6 +6,8 @@ use std::time::Duration;
 pub struct MediaStats {
     pub video_fps: f64,
     pub audio_fps: f64,
+    pub audio_bytes: u64,
+    pub audio_seconds: f64,
     pub keyframes: u32,
     pub video_mbps: f64,
     pub sink_write_time: Duration,
@@ -46,6 +48,14 @@ pub enum ReceiverEvent {
         phone_ip: Ipv4Addr,
         rtsp_port: u16,
     },
+    BindingStatus(&'static str),
+    BindingTrace {
+        attempt: u64,
+        stage: &'static str,
+        result: &'static str,
+        elapsed: Duration,
+        total: Duration,
+    },
     TransportNegotiated {
         ports: Ports,
     },
@@ -64,6 +74,12 @@ pub enum ReceiverEvent {
         reason: String,
     },
     RtspTrace {
+        message: String,
+    },
+    AudioNegotiation {
+        message: String,
+    },
+    InputTrace {
         message: String,
     },
     MediaStats(MediaStats),

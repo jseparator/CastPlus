@@ -28,6 +28,26 @@ pub fn respond(
     local_challenge: &[u8],
     local_id: &[u8],
 ) -> io::Result<Value> {
+    let mut seed = Zeroizing::new([0; 32]);
+    getrandom::fill(seed.as_mut()).map_err(io::Error::other)?;
+    let signing = SigningKey::from_bytes(&seed);
+    respond_signed(request, key, phone_challenge, local_challenge, local_id, &signing)
+        .map(|(reply, _)| reply)
+}
+
+pub(crate) struct VerifiedPeer {
+    pub(crate) id: Vec<u8>,
+    pub(crate) key: VerifyingKey,
+}
+
+pub(crate) fn respond_signed(
+    request: &Value,
+    key: &[u8; 16],
+    phone_challenge: &[u8],
+    local_challenge: &[u8],
+    local_id: &[u8],
+    signing: &SigningKey,
+) -> io::Result<(Value, VerifiedPeer)> {
     if request["message"].as_u64() != Some(3) {
         return Err(invalid());
     }
@@ -61,19 +81,14 @@ pub fn respond(
     let mut pubkey = [0; 32];
     hex::decode_to_slice(peer.auth_pk, &mut pubkey).map_err(|_| invalid())?;
     let signature = Signature::from_slice(signature).map_err(|_| invalid())?;
-    VerifyingKey::from_bytes(&pubkey)
-        .and_then(|key| {
-            key.verify_strict(
-                &digest(phone_challenge, local_challenge, identity),
-                &signature,
-            )
-        })
+    let verifying = VerifyingKey::from_bytes(&pubkey).map_err(|_| invalid())?;
+    verifying
+        .verify_strict(&digest(phone_challenge, local_challenge, identity), &signature)
         .map_err(|_| invalid())?;
-
-    // Approval is for a single casting session; the keypair is not a saved trust record.
-    let mut seed = Zeroizing::new([0; 32]);
-    getrandom::fill(seed.as_mut()).map_err(io::Error::other)?;
-    let signing = SigningKey::from_bytes(&seed);
+    let verified = VerifiedPeer {
+        id: hex::decode(peer.auth_id).map_err(|_| invalid())?,
+        key: verifying,
+    };
     let identity = json!({
         "authId": hex::encode_upper(local_id),
         "authPk": hex::encode_upper(signing.verifying_key().as_bytes()),
@@ -89,5 +104,6 @@ pub fn respond(
         .encrypt_in_place_detached((&*nonce).into(), RESPONSE, body)
         .map_err(|_| io::Error::other("cannot encrypt HiChain key exchange"))?;
     response.extend_from_slice(&tag);
-    Ok(json!({"message": 0x8003, "payload": {"exAuthInfo": hex::encode_upper(response)}}))
+    let reply = json!({"message": 0x8003, "payload": {"exAuthInfo": hex::encode_upper(response)}});
+    Ok((reply, verified))
 }

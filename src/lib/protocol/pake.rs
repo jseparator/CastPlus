@@ -91,6 +91,11 @@ fn version(version: &Value) -> Option<[u32; 3]> {
     fields.next().is_none().then_some(value)
 }
 
+pub(super) fn supports_v1(versions: &Value) -> bool {
+    version(&versions["minVersion"]).is_some_and(|v| v <= [1, 0, 0])
+        && version(&versions["currentVersion"]).is_some_and(|v| v >= [1, 0, 0])
+}
+
 fn field(value: &Value, destination: &mut [u8]) -> io::Result<()> {
     hex::decode_to_slice(value.as_str().ok_or_else(malformed)?, destination)
         .map_err(|_| malformed())
@@ -100,8 +105,7 @@ impl Pake {
     pub fn start(request: &Value, pin: &[u8; 6]) -> io::Result<(Self, Value)> {
         let payload = &request["payload"];
         let versions = &payload["version"];
-        let compatible = version(&versions["minVersion"]).is_some_and(|v| v <= [1, 0, 0])
-            && version(&versions["currentVersion"]).is_some_and(|v| v >= [1, 0, 0]);
+        let compatible = supports_v1(versions);
         if request["message"].as_u64() != Some(1)
             || payload["operationCode"].as_u64() != Some(1)
             || !compatible
@@ -235,7 +239,7 @@ fn calculate<const L: usize>(
     Ok(())
 }
 
-fn derive(ikm: &[u8], salt: &[u8; 16], info: &[u8], output: &mut [u8]) {
+pub(super) fn derive(ikm: &[u8], salt: &[u8; 16], info: &[u8], output: &mut [u8]) {
     Hkdf::<Sha256>::new(Some(salt), ikm)
         .expand(info, output)
         .expect("fixed valid HKDF output length");

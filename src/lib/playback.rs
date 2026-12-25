@@ -1,6 +1,7 @@
 use crate::media_packet::{AccessUnit, Depacketizer};
 use crate::observer::{MediaStats, Observer, ReceiverEvent};
 use crate::sink::{MediaSink, MediaTrack};
+use crate::transport_stream::is_adts;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io::{self, BufReader, ErrorKind, Read};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream};
@@ -12,6 +13,25 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_RTP_FRAME: usize = 10 * 1024 * 1024;
 const ACCESS_UNIT_QUEUE: usize = 64;
 const SOCKET_RECV_BUFFER: usize = 4 * 1024 * 1024;
+
+fn aac_payload(data: &[u8]) -> (u64, f64) {
+    const RATES: [u32; 13] = [
+        96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+    ];
+    if !is_adts(data) {
+        return (data.len() as u64, 1024.0 / 48000.0);
+    }
+    let header = if data[1] & 1 == 0 { 9 } else { 7 };
+    let index = usize::from((data[2] >> 2) & 15);
+    let Some(&rate) = RATES.get(index) else {
+        return (0, 0.0);
+    };
+    let blocks = 1 + (data[6] & 3);
+    (
+        data.len().saturating_sub(header) as u64,
+        1024.0 * f64::from(blocks) / f64::from(rate),
+    )
+}
 
 pub struct MediaSockets {
     pub port: u16,
@@ -96,6 +116,8 @@ pub fn run(
             let mut window_start = Instant::now();
             let mut video_frames = 0u32;
             let mut audio_frames = 0u32;
+            let mut audio_bytes = 0u64;
+            let mut audio_seconds = 0.0;
             let mut keyframes = 0u32;
             let mut video_bytes = 0usize;
             let mut write_time = Duration::ZERO;
@@ -114,7 +136,12 @@ pub fn run(
                             return Ok(());
                         }
                         match track {
-                            MediaTrack::Audio => audio_frames += 1,
+                            MediaTrack::Audio => {
+                                let (bytes, duration) = aac_payload(&unit.data);
+                                audio_frames += 1;
+                                audio_bytes += bytes;
+                                audio_seconds += duration;
+                            }
                             MediaTrack::Video => {
                                 video_frames += 1;
                                 video_bytes += unit.data.len();
@@ -136,6 +163,8 @@ pub fn run(
                     observer.on_event(ReceiverEvent::MediaStats(MediaStats {
                         video_fps: f64::from(video_frames) / secs,
                         audio_fps: f64::from(audio_frames) / secs,
+                        audio_bytes,
+                        audio_seconds,
                         keyframes,
                         video_mbps: (video_bytes as f64 * 8.0) / (secs * 1_000_000.0),
                         sink_write_time: write_time,
@@ -144,6 +173,8 @@ pub fn run(
                     window_start = Instant::now();
                     video_frames = 0;
                     audio_frames = 0;
+                    audio_bytes = 0;
+                    audio_seconds = 0.0;
                     keyframes = 0;
                     video_bytes = 0;
                     write_time = Duration::ZERO;

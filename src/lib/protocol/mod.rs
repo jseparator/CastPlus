@@ -1,8 +1,10 @@
+pub(crate) mod audio;
 pub mod coap;
 pub mod dmsg;
 pub mod exchange;
 pub mod media_packet;
 pub mod pake;
 pub mod rtsp;
+pub(crate) mod trust;
 pub mod transport_stream;
 pub mod uibc;
