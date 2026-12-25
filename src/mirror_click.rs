@@ -83,18 +83,11 @@ impl Point {
         })
     }
 
-    fn wheel(&self, phase: &str) -> Result<MirrorAction, &'static str> {
+    fn swipe(&self, axis: usize, direction: f64) -> Result<MirrorAction, &'static str> {
         let at = self.map()?;
         let [cx, cy, cw, ch] = self.crop;
         let start = [cx.max(self.edge), cy];
         let end = [(cx + cw).min(self.video[0] - self.edge), cy + ch];
-        let (axis, direction) = match phase {
-            "wheel_up" => (1, 1.0),
-            "wheel_down" => (1, -1.0),
-            "wheel_left" => (0, 1.0),
-            "wheel_right" => (0, -1.0),
-            _ => return Err("unknown_phase"),
-        };
         let mut from = at;
         let mut to = at;
         for i in 0..2 {
@@ -150,8 +143,8 @@ impl MirrorControls {
     pub fn bindings(&mut self, data: &serde_json::Value) {
         self.down = None;
         log(format!(
-            "uibc_bind left={} wheel={} right={} esc={} toggle={}",
-            data["left"], data["wheel"], data["right"], data["esc"], data["toggle"]
+            "uibc_bind left={} wheel={} arrows={} right={} esc={} toggle={}",
+            data["left"], data["wheel"], data["arrows"], data["right"], data["esc"], data["toggle"]
         ));
         log(format!("uibc_control enabled={} source=player", self.enabled()));
     }
@@ -217,7 +210,10 @@ impl MirrorControls {
                 "press" if start.is_some() => return block("ambiguous_press"),
                 "press" => p.map().map(MirrorAction::Tap),
                 "back_mouse" => p.map().map(|_| MirrorAction::Back),
-                "wheel_up" | "wheel_down" | "wheel_left" | "wheel_right" => p.wheel(phase),
+                "wheel_up" | "arrow_up" => p.swipe(1, 1.0),
+                "wheel_down" | "arrow_down" => p.swipe(1, -1.0),
+                "wheel_left" | "arrow_left" => p.swipe(0, 1.0),
+                "wheel_right" | "arrow_right" => p.swipe(0, -1.0),
                 _ => return block("unknown_phase"),
             };
             let action = match result {

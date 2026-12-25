@@ -544,7 +544,7 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         environment["CASTPLUS_MPV"] = nil
         if #available(macOS 15.0, *) {
             environment["CASTPLUS_MIRROR_TAP"] = "1"
-            log("uibc_policy scope=mirror input=left,drag,wheel_xy,right,esc default=on toggle=C transport=castplus unknown=block")
+            log("uibc_policy scope=mirror input=left,drag,wheel_xy,arrows,right,esc default=on toggle=C transport=castplus unknown=block")
             environment["CASTPLUS_MPV"] = helper.appendingPathComponent("mpv.app/Contents/MacOS/mpv").path
             environment["CASTPLUS_MPV_SCRIPT"] = resources.appendingPathComponent("castplus.lua").path
             environment["CASTPLUS_AUDIO_PROBE"] = Bundle.main.executableURL?.path
@@ -1052,7 +1052,7 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
                 info += "\n若平板在出声，点投屏胶囊，再点卡片空白处切换声音。"
             } else if !decoder.isEmpty && process?.environment?["CASTPLUS_MIRROR_TAP"] == "1" {
                 info += mirrorControlEnabled
-                    ? "\n反控已开启。切到单应用投屏前，请在播放器中按 C 关闭。"
+                    ? "\n反控已开启，方向键可滑动。切到单应用投屏前请按 C 关闭。"
                     : "\n反控已关闭。镜像主屏时，在播放器中按 C 开启。"
             }
             show(playing, info, audioFailed ? .systemOrange : .systemGreen)

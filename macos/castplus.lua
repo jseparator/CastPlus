@@ -278,16 +278,23 @@ local function interact()
     end
 end
 
-local wheels = {"WHEEL_UP", "WHEEL_DOWN", "WHEEL_LEFT", "WHEEL_RIGHT"}
+local directions = {"UP", "DOWN", "LEFT", "RIGHT"}
 
 if os.getenv("CASTPLUS_MIRROR_TAP") == "1" then
     local down
-    local function sample()
-        local m = mp.get_property_native("mouse-pos")
+    local function sample(centered)
         local d = mp.get_property_native("osd-dimensions")
-        if not m or not m.x or not m.y then return nil, "no_pointer" end
         if not d or not d.w or not d.h or not d.ml or not d.mr or not d.mt or not d.mb then
             return nil, "no_viewport"
+        end
+        local vw, vh = d.w - d.ml - d.mr, d.h - d.mt - d.mb
+        local x, y
+        if centered then
+            x, y = d.ml + vw / 2, d.mt + vh / 2
+        else
+            local m = mp.get_property_native("mouse-pos")
+            if not m or not m.x or not m.y then return nil, "no_pointer" end
+            x, y = m.x, m.y
         end
         local w = number("video-dec-params/w") or layout.w
         local h = number("video-dec-params/h") or layout.h
@@ -306,7 +313,7 @@ if os.getenv("CASTPLUS_MIRROR_TAP") == "1" then
         elseif layout.margin > 0 then
             edge = layout.margin + 3 * math.max(2, math.floor(h / 360))
         end
-        return {x = m.x, y = m.y, viewport = {d.ml, d.mt, d.w - d.ml - d.mr, d.h - d.mt - d.mb},
+        return {x = x, y = y, viewport = {d.ml, d.mt, vw, vh},
                 crop = {cx, cy, cw, ch}, video = {w, h}, edge = edge, mode = index}
     end
 
@@ -362,7 +369,9 @@ if os.getenv("CASTPLUS_MIRROR_TAP") == "1" then
         if e.is_mouse and not e.canceled then interact() end
     end
 
-    local function bind_action(key, phase, wheel)
+    local function bind_action(key, phase)
+        local wheel = phase:match("^wheel_")
+        local centered = phase:match("^arrow_")
         local function run()
             if not enabled then
                 if phase == "back_esc" then mp.set_property_bool("fullscreen", false) end
@@ -378,7 +387,7 @@ if os.getenv("CASTPLUS_MIRROR_TAP") == "1" then
             if down then
                 reason = "pointer_busy"
             elseif phase ~= "back_esc" then
-                p, reason = sample()
+                p, reason = sample(centered)
             elseif mp.get_property_bool("pause", false) then
                 reason = "paused"
             end
@@ -390,28 +399,34 @@ if os.getenv("CASTPLUS_MIRROR_TAP") == "1" then
     mp.add_forced_key_binding("c", "cast-control", toggle_control)
     mp.add_forced_key_binding("C", "cast-control-shift", toggle_control)
     mp.add_forced_key_binding("MBTN_LEFT", "cast-left", left, {complex = true})
-    for _, key in ipairs(wheels) do bind_action(key, key:lower(), true) end
-    bind_action("MBTN_RIGHT", "back_mouse", false)
-    bind_action("ESC", "back_esc", false)
+    for _, key in ipairs(directions) do
+        bind_action("WHEEL_" .. key, "wheel_" .. key:lower())
+        bind_action(key, "arrow_" .. key:lower())
+    end
+    bind_action("MBTN_RIGHT", "back_mouse")
+    bind_action("ESC", "back_esc")
     mp.register_event("file-loaded", function()
         update_title()
         local left_bound, toggle = false, false
-        local wheel, right, esc = 0, 0, 0
+        local wheel, arrows, right, esc = 0, 0, 0, 0
         for _, binding in ipairs(mp.get_property_native("input-bindings") or {}) do
             local cmd = binding.cmd or ""
             if cmd:find("/cast-left", 1, true) then left_bound = true end
             if cmd:find("/cast-control", 1, true) then toggle = true end
             if cmd:find("/cast-wheel_", 1, true) then wheel = wheel + 1 end
+            if cmd:find("/cast-arrow_", 1, true) then arrows = arrows + 1 end
             if cmd:find("/cast-back_mouse", 1, true) then right = right + 1 end
             if cmd:find("/cast-back_esc", 1, true) then esc = esc + 1 end
         end
         io.stdout:write(utils.format_json({event = "mpv_pointer_ready", left = left_bound, toggle = toggle,
-            wheel = wheel, right = right, esc = esc}) .. "\n")
+            wheel = wheel, arrows = arrows, right = right, esc = esc}) .. "\n")
         io.stdout:flush()
     end)
 else
     mp.add_key_binding("MBTN_LEFT", "cast-latency-left", interact)
-    for _, key in ipairs(wheels) do mp.add_key_binding(key, "cast-latency-" .. key, interact) end
+    for _, key in ipairs(directions) do
+        mp.add_key_binding("WHEEL_" .. key, "cast-latency-WHEEL_" .. key, interact)
+    end
 end
 
 local last_audio

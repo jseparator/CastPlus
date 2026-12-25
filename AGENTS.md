@@ -41,3 +41,4 @@
 - All Git commits require explicit user authorization.
 - Once authorized, use Conventional Commits unless the user specifies another format.
 - Local commits, remote pushes, and releases are each gated by their own explicit authorization.
+- For CastPlus releases, push the current branch first, then tag the published commit with `v` followed by the macOS app version from `macos/Info.plist` (e.g. `v0.1.23`).
