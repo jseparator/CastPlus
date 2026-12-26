@@ -164,11 +164,13 @@ private struct AudioMonitor {
     }
 }
 
-final class ReceiverApp: NSObject, NSApplicationDelegate {
+final class ReceiverApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "CastPlus"
     private var window: NSWindow!
     private var process: Process?
-    private var input: Pipe?
+    private var input: FileHandle?
+    private var native: NativeChannel?
+    private let engine = NSPopUpButton()
     private let source = NSTextField(labelWithString: "同网段自动发现")
     private var network: LocalNetwork?
     private var listeningRequested = false
@@ -238,6 +240,7 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
     private var busy = false
     private var lastFailure = ""
     private var lastEvent = ""
+    private let logQueue = DispatchQueue(label: "CastPlus.log", qos: .utility)
     private var generation = 0
     private let logFile = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/MatePadCast/receiver.log")
@@ -259,9 +262,10 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         NSApp.mainMenu = root
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 484, height: 334),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 484, height: 372),
                           styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         window.title = name
+        window.delegate = self
         window.isReleasedWhenClosed = false
         window.center()
         let content = window.contentView!
@@ -273,27 +277,38 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         icon.image = NSImage(systemSymbolName: "airplayvideo", accessibilityDescription: "投屏")
         icon.symbolConfiguration = .init(pointSize: 30, weight: .medium)
         icon.contentTintColor = .controlAccentColor
-        place(icon, 26, 257, 44, 48)
+        place(icon, 26, 295, 44, 48)
         let title = NSTextField(labelWithString: name)
         title.font = .systemFont(ofSize: 22, weight: .semibold)
-        place(title, 83, 278, 180, 29)
+        place(title, 83, 316, 180, 29)
+        engine.addItem(withTitle: "原生 · 低延迟")
+        if #available(macOS 15, *) {
+            engine.addItem(withTitle: "兼容 · mpv")
+        } else {
+            engine.addItem(withTitle: "兼容 · ffplay")
+        }
+        engine.selectItem(at: UserDefaults.standard.bool(forKey: "compatibilityPlayer") ? 1 : 0)
+        engine.target = self
+        engine.action = #selector(changeMode)
+        engine.toolTip = "原生播放器操作时优先显示最新画面，无操作 5 秒后恢复音画同步。遇到兼容问题时可切换播放器。"
+        place(engine, 268, 313, 192, 31)
         profile.addItems(withTitles: modes.map { "\($0.0) · \($0.3) fps" })
         let saved = UserDefaults.standard.integer(forKey: "profile")
         profile.selectItem(at: modes.indices.contains(saved) ? saved : 0)
         profile.toolTip = "超清请求 2560 × 1440、60 fps、16 Mbps，4K 请求 3840 × 2160、60 fps、20 Mbps。实际画质取决于发送设备。只去侧边会保留画面完整高度，柔化侧边适合 16:9 全屏。"
         profile.target = self
         profile.action = #selector(changeMode)
-        place(profile, 268, 276, 192, 31)
+        place(profile, 268, 279, 192, 31)
         address.textColor = .secondaryLabelColor
         address.font = .systemFont(ofSize: 12)
-        place(address, 84, 256, 370, 19)
+        place(address, 27, 257, 430, 19)
         status.font = .systemFont(ofSize: 17, weight: .semibold)
-        place(status, 27, 212, 430, 25)
+        place(status, 27, 230, 430, 25)
         detail.font = .systemFont(ofSize: 14)
-        detail.maximumNumberOfLines = 3
+        detail.maximumNumberOfLines = 4
         detail.lineBreakMode = .byWordWrapping
         detail.textColor = .secondaryLabelColor
-        place(detail, 27, 147, 430, 58)
+        place(detail, 27, 147, 430, 77)
         pin.font = .monospacedDigitSystemFont(ofSize: 35, weight: .semibold)
         pin.textColor = .controlAccentColor
         pin.alignment = .center
@@ -308,7 +323,7 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         restoreAudio.target = self
         restoreAudio.action = #selector(recoverAudio)
         restoreAudio.title = "恢复声音"
-        restoreAudio.toolTip = "保留无线连接，在下一个视频关键帧重开播放器。画面会短暂切换。"
+        restoreAudio.toolTip = "原生播放时只重建声音输出。兼容播放时在下一个视频关键帧重开播放器。"
         restoreAudio.isHidden = true
         place(restoreAudio, 290, 110, 132, 34)
         let separator = NSBox()
@@ -359,9 +374,12 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
     private func log(_ event: String) {
         guard lastEvent != event || event.hasPrefix("uibc_") else { return }
         lastEvent = event
-        var lines = (try? String(contentsOf: logFile, encoding: .utf8))?.split(separator: "\n").suffix(359).map(String.init) ?? []
-        lines.append("\(ISO8601DateFormatter().string(from: Date())) \(event)")
-        try? (lines.joined(separator: "\n") + "\n").write(to: logFile, atomically: true, encoding: .utf8)
+        let date = Date()
+        logQueue.async { [logFile] in
+            var lines = (try? String(contentsOf: logFile, encoding: .utf8))?.split(separator: "\n").suffix(359).map(String.init) ?? []
+            lines.append("\(ISO8601DateFormatter().string(from: date)) \(event)")
+            try? (lines.joined(separator: "\n") + "\n").write(to: logFile, atomically: true, encoding: .utf8)
+        }
     }
 
     @objc private func stop() {
@@ -373,7 +391,9 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         hiddenPlayer = false
         let old = process
         process = nil
-        try? input?.fileHandleForWriting.close()
+        native?.stop()
+        native = nil
+        try? input?.close()
         input = nil
         if let old = old, old.isRunning {
             old.terminate()
@@ -445,8 +465,16 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
     private func requestRecovery(automaticReason: String? = nil) {
         guard let input, process?.isRunning == true, busy, !hiddenPlayer, !waitingForVideo,
               !recoveryPending, visibility.isEnabled, !visibility.isHidden else { return }
+        if let canvas = native?.canvas {
+            canvas.media.requestAudioReset()
+            monitor.armed = false
+            nextAutomaticRecovery = ProcessInfo.processInfo.systemUptime + 8
+            log("native_audio_reset reason=\(automaticReason ?? "manual")")
+            show("正在恢复声音", "画面保持播放，收到下一帧音频时将重新打开声音输出。", .controlAccentColor)
+            return
+        }
         do {
-            try input.fileHandleForWriting.write(contentsOf: Data("recover-audio\n".utf8))
+            try input.write(contentsOf: Data("recover-audio\n".utf8))
             recoveryPending = true
             restoreAudio.isEnabled = false
             monitor.armed = false
@@ -462,7 +490,7 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         guard let input, process?.isRunning == true else { return }
         visibility.isEnabled = false
         do {
-            try input.fileHandleForWriting.write(contentsOf: Data((hiddenPlayer ? "resume\n" : "hide\n").utf8))
+            try input.write(contentsOf: Data((hiddenPlayer ? "resume\n" : "hide\n").utf8))
         } catch {
             visibility.isEnabled = true
             show("无法切换播放状态", "请检查无线投屏连接。", .systemOrange)
@@ -522,6 +550,8 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
             help.stringValue = "按 W 切换自动比例和完整原画，按 F 切换全屏。"
         }
         UserDefaults.standard.set(profile.indexOfSelectedItem, forKey: "profile")
+        let useCompatibility = engine.indexOfSelectedItem == 1
+        UserDefaults.standard.set(useCompatibility, forKey: "compatibilityPlayer")
         address.stringValue = "\(host)  ·  \(width) × \(height)  ·  \(fps) fps"
         show("正在启动…", "若系统请求访问本地网络，请选择「允许」。")
         let child = Process()
@@ -541,33 +571,55 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         log("audio_preference codec=aac target_bps=320000 sample_rate=48000 channels=2 proactive=true")
         log("video_request \(width)x\(height) fps=\(fps) bitrate=\(bitrate)")
         let resources = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources")
+        let channel = useCompatibility ? nil : NativeChannel(viewMode: videoView) { [weak self] in self?.log($0) }
+        environment["CASTPLUS_NATIVE"] = channel == nil ? nil : "1"
+        environment["CASTPLUS_MIRROR_TAP"] = nil
         environment["CASTPLUS_MPV"] = nil
+        if channel != nil {
+            environment["CASTPLUS_MIRROR_TAP"] = "1"
+            log("player_preference native hwdec=videotoolbox renderer=metal view=\(videoView)")
+        } else if !useCompatibility {
+            log("native_failure reason=socketpair")
+        }
         if #available(macOS 15.0, *) {
             environment["CASTPLUS_MIRROR_TAP"] = "1"
-            log("uibc_policy scope=mirror input=left,drag,wheel_xy,arrows,right,esc default=on toggle=C transport=castplus unknown=block")
             environment["CASTPLUS_MPV"] = helper.appendingPathComponent("mpv.app/Contents/MacOS/mpv").path
             environment["CASTPLUS_MPV_SCRIPT"] = resources.appendingPathComponent("castplus.lua").path
             environment["CASTPLUS_AUDIO_PROBE"] = Bundle.main.executableURL?.path
             environment["CASTPLUS_SIDES_SHADER"] = resources.appendingPathComponent("castplus-sides.glsl").path
-            log("player_preference mpv hwdec=videotoolbox scaler_preset=\(scaler)")
-            log("playback_policy view=\(videoView) audio=follow_source")
-            log("latency_auto idle_ms=5000 interactive_ms=100 viewing_ms=900 catch_up=adaptive cache=gradual crop=absolute idle_gap_ms=500")
-            log("stereo_recovery enabled=\(environment["CASTPLUS_AUDIO_PROBE"] != nil) mode=ao_reload")
+            if channel == nil {
+                log("player_preference mpv hwdec=videotoolbox scaler_preset=\(scaler)")
+                log("playback_policy view=\(videoView) audio=follow_source")
+                log("latency_auto idle_ms=5000 interactive_ms=100 viewing_ms=900 catch_up=adaptive cache=gradual crop=absolute idle_gap_ms=500")
+                log("stereo_recovery enabled=\(environment["CASTPLUS_AUDIO_PROBE"] != nil) mode=ao_reload")
+            }
+        }
+        if environment["CASTPLUS_MIRROR_TAP"] == "1" {
+            log("uibc_policy scope=mirror input=left,drag,wheel_xy,arrows,right,esc default=on toggle=C transport=castplus unknown=block")
         }
         let sampleRate = defaultOutputDevice().flatMap(nominalRate) == 44100 ? 44100 : 48000
         environment["CASTPLUS_AUDIO_RATE"] = String(sampleRate)
         log("output_rate \(sampleRate)")
         child.environment = environment
         let out = Pipe()
-        let commands = Pipe()
-        child.standardInput = commands
+        if let channel {
+            child.standardInput = channel.receiver
+            input = channel.commands
+            log("native_policy interactive_frames=1 viewing_frames=\(NativeMedia.viewingFrames)"
+                + " audio_lead_ms=\(NativeMedia.playoutDelay.value) idle_ms=5000")
+        } else {
+            let commands = Pipe()
+            child.standardInput = commands
+            input = commands.fileHandleForWriting
+        }
         child.standardOutput = out
         let errors = Pipe()
         child.standardError = errors
         process = child
-        input = commands
         do {
             try child.run()
+            native = channel
+            channel?.start()
         } catch {
             process = nil
             input = nil
@@ -616,6 +668,8 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, self.generation == token else { return }
                 self.process = nil
+                self.native?.stop()
+                self.native = nil
                 self.input = nil
                 self.busy = false
                 self.visibility.isHidden = true
@@ -859,6 +913,8 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
                 let hint: String
                 if summary.contains("result=pair_written") {
                     hint = "已发送无线点击。"
+                } else if summary.contains("result=hold_written") {
+                    hint = "已发送无线长按。"
                 } else if summary.contains("result=swipe_written") {
                     hint = "已发送无线滑动。"
                 } else if summary.contains("result=back_written") {
@@ -949,12 +1005,14 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
                 inputHint = ("钥匙串不可用，本次未保存设备绑定。", ProcessInfo.processInfo.systemUptime + 8)
             }
             show("正在投屏", "按播放器中的 F 键切换全屏，在投屏设备上停止投屏即可断开。", .systemGreen)
-        case "mpv_failed", "mpv_timeout":
+        case "native_start_failed":
+            show("正在切换到兼容播放器", "无法打开原生播放通道。", .systemOrange)
+        case "native_failed", "mpv_failed", "mpv_timeout":
             resetPlaybackStats()
             setPlayerHidden(false)
             waitingForVideo = true
             restoreAudio.isEnabled = false
-            show("正在切换到备用播放器", "硬件解码不可用，正在等待下一个视频关键帧。", .systemOrange)
+            show("正在切换到备用播放器", "播放未能继续，正在等待下一个视频关键帧。", .systemOrange)
         case "hidden", "resume_failed":
             setPlayerHidden(true)
             resetPlaybackStats()
@@ -980,6 +1038,31 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
             show("未能重开播放器", "原投屏连接仍在，可以再点「恢复声音」。", .systemOrange)
         case "stats":
             if hiddenPlayer || waitingForVideo || recoveryPending { return }
+            if let canvas = native?.canvas, canvas.video.width > 0 {
+                let logNative = monitor.afterGap >= 8 || Date().timeIntervalSince(lastStats) >= 5
+                let snapshot = canvas.media.stats(resetGaps: logNative)
+                if decoder != "原生 · VideoToolbox" {
+                    decoder = "原生 · VideoToolbox"
+                    log("player=native hwdec=videotoolbox renderer=metal")
+                }
+                if interactive != snapshot.interactive {
+                    interactive = snapshot.interactive
+                    log("native_mode \(snapshot.interactive ? "interactive" : "viewing")")
+                }
+                receivedSize = "\(Int(canvas.video.width))x\(Int(canvas.video.height))"
+                let video = snapshot.video
+                drops = video.drops
+                audioMoving = snapshot.audio
+                monitor.playbackTime = canvas.playbackTime
+                if logNative {
+                    let wait = snapshot.displayWait.map(String.init) ?? "unknown"
+                    log("native_video size=\(receivedSize) inset=\(canvas.inset) queued_frames=\(snapshot.queued) resets=\(snapshot.resets)"
+                        + " pending_video=\(snapshot.pendingVideo) pending_audio=\(snapshot.pendingAudio) skip_a=\(snapshot.skippedAudio) receive_to_draw_ms=\(wait)"
+                        + " video_gap_ms=\(snapshot.videoGapMs) audio_gap_ms=\(snapshot.audioGapMs)"
+                        + " selected_frames=\(video.selected) drop_backlog=\(video.backlog) drop_late=\(video.late)"
+                        + " drop_interactive=\(video.interactive) drop_jump=\(video.discontinuity)")
+                }
+            }
             let fps = data["fps"] as? Double ?? 0
             let mbps = data["mbps"] as? Double ?? 0
             let audio = data["audio"] as? Double ?? 0
@@ -1067,8 +1150,14 @@ final class ReceiverApp: NSObject, NSApplicationDelegate {
         default: break
         }
     }
+    func windowWillClose(_ notification: Notification) {
+        if native != nil { stop() }
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
-    func applicationWillTerminate(_ notification: Notification) { stop() }
+    func applicationWillTerminate(_ notification: Notification) {
+        stop()
+        logQueue.sync {}
+    }
 }
 
 if CommandLine.arguments.dropFirst().elementsEqual(["--wait-for-stereo"]) {

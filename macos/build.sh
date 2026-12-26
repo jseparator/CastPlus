@@ -47,9 +47,13 @@ else
     MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release --locked -j 3 --target "$rust_target"
     receiver="$source_root/target/$rust_target/release/castplus-discovery"
 fi
-if [[ ! -x "$build/$executable" || macos/main.swift -nt "$build/$executable" ]]; then
-    swiftc -swift-version 5 -O -target "$arch-apple-macosx13.0" -module-cache-path "$build/modules" macos/main.swift -o "$build/$executable"
-fi
+sources=(macos/main.swift macos/Native*.swift)
+for source in "${sources[@]}"; do
+    if [[ ! -x "$build/$executable" || "$source" -nt "$build/$executable" ]]; then
+        swiftc -swift-version 5 -O -target "$arch-apple-macosx13.0" -module-cache-path "$build/modules" "${sources[@]}" -o "$build/$executable"
+        break
+    fi
+done
 lipo "$build/$executable" -verify_arch "$arch"
 lipo "$receiver" -verify_arch "$arch"
 if [[ ! -f "$build/$icon.icns" || macos/icon.swift -nt "$build/$icon.icns" ]]; then

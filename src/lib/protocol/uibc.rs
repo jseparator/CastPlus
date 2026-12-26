@@ -223,39 +223,22 @@ impl InputPolicy {
         if input.opened < session || input.sent.elapsed() > Duration::from_millis(250) {
             return Err("stale");
         }
-        self.mirror_only()?;
-        if !self.offered {
-            return Err("not_offered");
-        }
         if input.action == MirrorAction::Back {
+            self.mirror_only()?;
+            if !self.offered {
+                return Err("not_offered");
+            }
             return if self.back == Some(false) {
                 Err("back_declined")
             } else {
                 Ok(MirrorAction::Back)
             };
         }
-        if self.selected == Some(false) {
-            return Err("declined");
-        }
-        let [width, height] = input.video;
-        let a = u32::from(width) * u32::from(self.height);
-        let b = u32::from(height) * u32::from(self.width);
-        if a.abs_diff(b) > 4 * u32::from(self.width.max(self.height)) {
-            return Err("geometry");
-        }
-        let scale = |p, from, to| (u32::from(p) * u32::from(to) / u32::from(from)) as u16;
-        let map = |[x, y]: [u16; 2]| {
-            if x >= width || y >= height {
-                return Err("geometry");
-            }
-            Ok([scale(x, width, self.width), scale(y, height, self.height)])
-        };
+        let moving = matches!(input.action, MirrorAction::Swipe { .. });
+        let map = |point| self.map_point(input.video, point, moving);
         match input.action {
             MirrorAction::Tap(at) => Ok(MirrorAction::Tap(map(at)?)),
             MirrorAction::Swipe { from, to, duration_ms } => {
-                if self.movement == Some(false) {
-                    return Err("move_declined");
-                }
                 let (from, to) = (map(from)?, map(to)?);
                 if from == to {
                     return Err("no_motion");
@@ -264,6 +247,31 @@ impl InputPolicy {
             }
             MirrorAction::Back => unreachable!(),
         }
+    }
+
+    pub(crate) fn map_point(
+        &self,
+        [width, height]: [u16; 2],
+        [x, y]: [u16; 2],
+        moving: bool,
+    ) -> Result<[u16; 2], &'static str> {
+        self.mirror_only()?;
+        if !self.offered {
+            return Err("not_offered");
+        }
+        if self.selected == Some(false) {
+            return Err("declined");
+        }
+        if moving && self.movement == Some(false) {
+            return Err("move_declined");
+        }
+        let a = u32::from(width) * u32::from(self.height);
+        let b = u32::from(height) * u32::from(self.width);
+        if x >= width || y >= height || a.abs_diff(b) > 4 * u32::from(self.width.max(self.height)) {
+            return Err("geometry");
+        }
+        let scale = |p, from, to| (u32::from(p) * u32::from(to) / u32::from(from)) as u16;
+        Ok([scale(x, width, self.width), scale(y, height, self.height)])
     }
 }
 
@@ -295,6 +303,23 @@ impl Uibc {
         self.0.write_all(&packet)
     }
 
+    fn point(phase: u8, [x, y]: [u16; 2], session_key: &[u8; 16]) -> io::Result<Vec<u8>> {
+        let [xh, xl] = x.to_be_bytes();
+        let [yh, yl] = y.to_be_bytes();
+        Self::packet(0, &[phase, 0, 7, 1, 0, xh, xl, yh, yl, 0], session_key)
+    }
+
+    pub(crate) fn write_point(
+        &mut self,
+        phase: u8,
+        at: [u16; 2],
+        session_key: &[u8; 16],
+    ) -> io::Result<usize> {
+        let packet = Self::point(phase, at, session_key)?;
+        self.0.write_all(&packet)?;
+        Ok(packet.len())
+    }
+
     pub(crate) fn perform(
         &mut self,
         action: MirrorAction,
@@ -311,11 +336,7 @@ impl Uibc {
                 (from, to, u64::from(duration_ms), u32::from(duration_ms).div_ceil(16))
             }
         };
-        let point = |phase, [x, y]: [u16; 2]| {
-            let [xh, xl] = x.to_be_bytes();
-            let [yh, yl] = y.to_be_bytes();
-            Self::packet(0, &[phase, 0, 7, 1, 0, xh, xl, yh, yl, 0], session_key)
-        };
+        let point = |phase, at| Self::point(phase, at, session_key);
         let down = point(0, from)?;
         let up = point(1, to)?;
         let mut moves = Vec::with_capacity(steps as usize);

@@ -9,6 +9,7 @@ use crate::protocol::audio::AudioNegotiation;
 use crate::protocol::trust::{self, Authentication, Binding, Slot};
 use crate::rtsp::Rtsp;
 use crate::sink::MediaSinkFactory;
+use crate::touch::{TouchEvent, TouchWriter};
 use crate::uibc::{Key, MirrorInput, Uibc, trace};
 use aes::cipher::{KeyIvInit, StreamCipher};
 use serde::Deserialize;
@@ -29,6 +30,7 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 pub enum SessionCommand {
     Key(Key),
     Input(MirrorInput, Weak<()>),
+    Touch(TouchEvent),
     Stop,
 }
 
@@ -548,14 +550,26 @@ fn play(
         let stop_flag = &stopped;
         let cmd_observer = Arc::clone(observer);
         scope.spawn(move || {
+            let mut touch = TouchWriter::new(&policy, cmd_observer.as_ref(), opened, key);
             while !stop_flag.load(Ordering::Acquire) {
                 let command = match commands.recv_timeout(Duration::from_millis(100)) {
                     Ok(cmd) => cmd,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        touch.check(&mut uibc, false);
+                        continue;
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 };
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
                 let keypress = match command {
+                    SessionCommand::Touch(event) => {
+                        touch.handle(event, &mut uibc);
+                        continue;
+                    }
                     SessionCommand::Key(keypress) => {
+                        touch.check(&mut uibc, true);
                         let allowed = policy.lock().unwrap().mirror_only();
                         if let Err(reason) = allowed {
                             trace(cmd_observer.as_ref(), format!("uibc_block phase=key reason={reason}"));
@@ -570,13 +584,11 @@ fn play(
                                 "uibc_result n={n} result={result} elapsed_ms={}", input.sent.elapsed().as_millis()
                             ));
                         };
-                        if stop_flag.load(Ordering::Acquire) {
-                            break;
-                        }
                         if permit.upgrade().is_none() {
                             report("cancelled");
                             continue;
                         }
+                        touch.check(&mut uibc, true);
                         let Some(control) = uibc.as_mut() else {
                             report("no_channel");
                             continue;
@@ -615,6 +627,7 @@ fn play(
                     None => cmd_observer.on_event(ReceiverEvent::ReverseControlNotNegotiated),
                 }
             }
+            touch.check(&mut uibc, true);
         });
         let remote = scope.spawn(move || {
             let result = rtsp.run();

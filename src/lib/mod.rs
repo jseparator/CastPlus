@@ -7,6 +7,7 @@ pub mod protocol;
 pub mod receiver;
 pub mod session;
 pub mod sink;
+pub mod touch;
 
 pub use config::{DeviceIdentity, ReceiverConfig, VideoConfig};
 pub use observer::{MediaStats, NoopObserver, Observer, ReceiverEvent};

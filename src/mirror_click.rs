@@ -1,4 +1,5 @@
 use castplus_discovery::Controller;
+use castplus_discovery::touch::Touch;
 use castplus_discovery::uibc::{MirrorAction, MirrorInput};
 use serde::Deserialize;
 use std::io::{self, Write};
@@ -56,10 +57,23 @@ impl Point {
         Ok([x as u16, y as u16])
     }
 
+    fn same_view(&self, other: &Self) -> bool {
+        self.viewport == other.viewport && self.crop == other.crop && self.video == other.video
+            && self.mode == other.mode && self.edge == other.edge
+    }
+
+    fn log_map(&self, n: u64, kind: &str) -> [u16; 2] {
+        let [left, top, vw, vh] = self.viewport;
+        let [cx, cy, cw, ch] = self.crop;
+        let [width, height] = self.video;
+        log(format!(
+            "uibc_map n={n} action={kind} viewport={vw}x{vh}+{left}+{top} crop={cw}x{ch}+{cx}+{cy} frame={width}x{height} inside=true"
+        ));
+        [width as u16, height as u16]
+    }
+
     fn release(&self, end: &Self, moved: bool, elapsed: f64) -> Result<MirrorAction, &'static str> {
-        if self.viewport != end.viewport || self.crop != end.crop || self.video != end.video
-            || self.mode != end.mode || self.edge != end.edge
-        {
+        if !self.same_view(end) {
             return Err("view_changed");
         }
         let from = self.map()?;
@@ -114,6 +128,7 @@ struct Press {
 pub struct MirrorControls {
     number: u64,
     down: Option<Press>,
+    touch: Option<(Point, Touch)>,
     session_enabled: Arc<AtomicBool>,
     permit: Option<Arc<()>>,
 }
@@ -124,6 +139,7 @@ impl MirrorControls {
         Self {
             number: 0,
             down: None,
+            touch: None,
             session_enabled,
             permit: enabled.then(|| Arc::new(())),
         }
@@ -135,6 +151,7 @@ impl MirrorControls {
 
     pub fn set_enabled(&mut self, enabled: bool) {
         self.down = None;
+        self.touch = None;
         self.permit = enabled.then(|| Arc::new(()));
         self.session_enabled.store(enabled, Ordering::Release);
         log(format!("uibc_control enabled={enabled} source=key"));
@@ -142,6 +159,7 @@ impl MirrorControls {
 
     pub fn bindings(&mut self, data: &serde_json::Value) {
         self.down = None;
+        self.touch = None;
         log(format!(
             "uibc_bind left={} wheel={} arrows={} right={} esc={} toggle={}",
             data["left"], data["wheel"], data["arrows"], data["right"], data["esc"], data["toggle"]
@@ -156,18 +174,72 @@ impl MirrorControls {
         }
     }
 
+    pub fn cancel_touch(&mut self) {
+        self.touch = None;
+    }
+
+    fn handle_touch(&mut self, event: Pointer, opened: Instant, controller: &Controller) {
+        let phase = event.phase.as_str();
+        if phase == "touch_cancel" {
+            self.cancel_touch();
+            return;
+        }
+        if phase == "touch_down" {
+            self.cancel_touch();
+            self.down = None;
+            self.number += 1;
+            log(format!("uibc_input n={} phase=touch_down", self.number));
+        } else if self.touch.is_none() {
+            return;
+        }
+        let n = self.number;
+        let block = |reason: &str| log(format!("uibc_block n={n} reason={reason}"));
+        let active = self.touch.take();
+        if let Some(reason) = event.blocked {
+            return block(&reason);
+        }
+        let Some(point) = event.point else { return block("missing_point") };
+        let at = match point.map() {
+            Ok(at) => at,
+            Err(reason) => return block(reason),
+        };
+        if let Some((start, touch)) = active {
+            if !start.same_view(&point) {
+                return block("view_changed");
+            }
+            match phase {
+                "touch_move" => {
+                    touch.move_to(at);
+                    self.touch = Some((start, touch));
+                }
+                "touch_up" => touch.finish(at),
+                _ => block("unknown_phase"),
+            }
+        } else if let Some(permit) = &self.permit {
+            let video = point.log_map(n, "touch");
+            let Some(touch) = controller.begin_touch(n, opened, video, at, permit) else {
+                return block("command_closed");
+            };
+            self.touch = Some((point, touch));
+        }
+    }
+
     pub fn handle(&mut self, data: serde_json::Value, opened: Instant, controller: &Controller) {
         let Some(permit) = self.permit.as_ref() else {
             return;
         };
         let Ok(event) = serde_json::from_value::<Pointer>(data) else {
             self.down = None;
+            self.cancel_touch();
             log("uibc_block reason=invalid_pointer_message".into());
             return;
         };
         let now = Instant::now();
         let phase = event.phase.as_str();
-        if !matches!(phase, "down" | "press" | "up") && self.down.is_some() {
+        if phase.starts_with("touch_") {
+            return self.handle_touch(event, opened, controller);
+        }
+        if self.touch.is_some() || (!matches!(phase, "down" | "press" | "up") && self.down.is_some()) {
             log(format!("uibc_block phase={phase} reason=pointer_busy"));
             return;
         }
@@ -220,18 +292,12 @@ impl MirrorControls {
                 Ok(action) => action,
                 Err(reason) => return block(reason),
             };
-            let [left, top, vw, vh] = p.viewport;
-            let [cx, cy, cw, ch] = p.crop;
-            let [width, height] = p.video;
             let kind = match action {
                 MirrorAction::Swipe { .. } if phase == "up" => "drag",
                 MirrorAction::Tap(_) => "tap",
                 _ => phase,
             };
-            log(format!(
-                "uibc_map n={n} action={kind} viewport={vw}x{vh}+{left}+{top} crop={cw}x{ch}+{cx}+{cy} frame={width}x{height} inside=true"
-            ));
-            (action, [width as u16, height as u16])
+            (action, p.log_map(n, kind))
         };
         let input = MirrorInput { number: n, action, video, opened, sent: now };
         if !controller.send_mirror_input(input, permit) {

@@ -12,6 +12,9 @@
 - Purpose: Cross-platform-ready Rust library (`castplus_discovery`) and CLI receiver (`castplus-discovery`) for Huawei Cast+ screen mirroring, implementing CoAP discovery broadcasts (UDP 5684), DMsg TCP session handling, PAKE/key exchange, RTSP negotiation, AES-CTR media depacketization, pluggable `MediaSink` / `Observer` / `Controller` interfaces, MPEG-TS muxing piped to `ffplay`, and UIBC input forwarding.
 - Directory responsibilities:
   - `src/main.rs`: Thin CLI frontend using `clap`.
+  - `src/app_player.rs` and `src/native_player.rs`: macOS playback selection and the private bidirectional channel for compressed video, audio and input events.
+  - `src/lib/touch.rs`: Real-time pointer gesture lifecycle, move coalescing and release on cancellation for UIBC.
+  - `macos/`: Swift receiver UI and native VideoToolbox, Metal and AVFoundation player, with mpv and ffplay compatibility playback.
   - `src/lib/`: Cross-platform Rust library (`castplus_discovery`, root `src/lib/mod.rs`), with high-level runtime/abstraction modules (`receiver.rs`, `config.rs`, `observer.rs`, `sink.rs`, `discovery.rs`, `session.rs`, `playback.rs`) and wire-protocol modules under `src/lib/protocol/` (`coap.rs`, `dmsg.rs`, `exchange.rs`, `media_packet.rs`, `pake.rs`, `rtsp.rs`, `transport_stream.rs`, `uibc.rs`).
   - `target/`: Generated Cargo build artifacts.
 - Language and version source: Rust edition 2024 declared in `Cargo.toml` (`castplus-discovery` v0.1.0, `publish = false`).

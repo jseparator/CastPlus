@@ -2,6 +2,8 @@ mod app_player;
 mod live_feed;
 mod mirror_click;
 mod mpv_player;
+#[cfg(target_os = "macos")]
+mod native_player;
 
 use app_player::AppPlayerFactory;
 use castplus_discovery::{
@@ -276,6 +278,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "back" => controller.send_key(Key::Back),
                     "home" => controller.send_key(Key::Home),
                     "stop" => controller.stop_session(),
+                    #[cfg(target_os = "macos")]
+                    message if app_mode && message.starts_with("native ") => {
+                        player.native.handle(&message[7..], &controller);
+                        true
+                    }
                     "recover-audio" if app_mode => {
                         player.recover_audio();
                         true

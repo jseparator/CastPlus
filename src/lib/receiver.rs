@@ -4,6 +4,7 @@ use crate::observer::{Observer, ReceiverEvent};
 use crate::protocol::audio::AudioNegotiation;
 use crate::session::{self, SessionCommand};
 use crate::sink::MediaSinkFactory;
+use crate::touch::Touch;
 use crate::uibc::{Key, MirrorInput};
 use std::collections::HashSet;
 use std::io::{self, ErrorKind};
@@ -12,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver as MpscReceiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub struct Controller {
@@ -21,6 +22,17 @@ pub struct Controller {
 }
 
 impl Controller {
+    pub fn begin_touch(
+        &self,
+        number: u64,
+        opened: Instant,
+        video: [u16; 2],
+        at: [u16; 2],
+        permit: &Arc<()>,
+    ) -> Option<Touch> {
+        Touch::begin(self.commands.clone(), number, opened, video, at, permit)
+    }
+
     pub fn send_mirror_input(&self, input: MirrorInput, permit: &Arc<()>) -> bool {
         self.commands
             .send(SessionCommand::Input(input, Arc::downgrade(permit)))

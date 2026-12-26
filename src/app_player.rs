@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
 pub struct AppPlayerFactory {
+    #[cfg(target_os = "macos")]
+    pub native: crate::native_player::NativeLink,
     controller: Controller,
     factory: FfplaySinkFactory,
     fps: u32,
@@ -18,6 +20,8 @@ pub struct AppPlayerFactory {
 impl AppPlayerFactory {
     pub fn new(factory: FfplaySinkFactory, fps: u32, controller: Controller) -> Self {
         Self {
+            #[cfg(target_os = "macos")]
+            native: Default::default(),
             controller,
             factory,
             fps,
@@ -46,6 +50,8 @@ impl MediaSinkFactory for AppPlayerFactory {
             title: title.to_owned(),
             player: None,
             mirror_enabled: Arc::new(AtomicBool::new(true)),
+            use_native: cfg!(target_os = "macos")
+                && std::env::var("CASTPLUS_NATIVE").as_deref() == Ok("1"),
             use_mpv: std::env::var_os("CASTPLUS_MPV").is_some(),
             hidden: false,
             headers: Default::default(),
@@ -60,6 +66,7 @@ struct AppPlayer {
     title: String,
     player: Option<Box<dyn MediaSink>>,
     mirror_enabled: Arc<AtomicBool>,
+    use_native: bool,
     use_mpv: bool,
     hidden: bool,
     headers: [Vec<u8>; 2],
@@ -73,6 +80,16 @@ fn notify(event: &str) {
 
 impl AppPlayer {
     fn open_player(&mut self) -> io::Result<Box<dyn MediaSink>> {
+        #[cfg(target_os = "macos")]
+        if self.use_native {
+            match self.control.native.open(Arc::clone(&self.mirror_enabled)) {
+                Ok(player) => return Ok(Box::new(player)),
+                Err(_) => {
+                    self.use_native = false;
+                    notify("native_start_failed");
+                }
+            }
+        }
         if self.use_mpv {
             match MpvPlayer::open(
                 &self.title,
@@ -91,17 +108,22 @@ impl AppPlayer {
     }
 
     fn fallback(&mut self, error: io::Error) -> io::Result<()> {
-        if !self.use_mpv {
+        let event = if self.use_native {
+            self.use_native = false;
+            "native_failed"
+        } else if self.use_mpv {
+            self.use_mpv = false;
+            if error.kind() == io::ErrorKind::TimedOut {
+                "mpv_timeout"
+            } else {
+                "mpv_failed"
+            }
+        } else {
             return Err(error);
-        }
-        self.use_mpv = false;
+        };
         self.player = None;
         self.control.reopen.store(false, Ordering::Release);
-        notify(if error.kind() == io::ErrorKind::TimedOut {
-            "mpv_timeout"
-        } else {
-            "mpv_failed"
-        });
+        notify(event);
         Ok(())
     }
 
@@ -171,7 +193,7 @@ impl MediaSink for AppPlayer {
             && unit.keyframe
             && self.control.reopen.swap(false, Ordering::AcqRel);
         let complete = (track == MediaTrack::Video && unit.keyframe && !has_headers
-            && (self.use_mpv || recovering || self.player.is_none()))
+            && (self.use_native || self.use_mpv || recovering || self.player.is_none()))
             .then(|| self.with_headers(unit));
         let unit = complete.as_ref().unwrap_or(unit);
         if !recovering && let Some(player) = &mut self.player {
